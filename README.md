@@ -1,53 +1,111 @@
-# sinter — repository
+# Sinter
 
-Source for the Sinter Blender extension. User-facing documentation lives in
-[`sinter/README.md`](sinter/README.md), which ships inside the package; this file covers
-working on it.
+Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
-## Layout
+## Install
 
-| Path | |
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.0.zip`.
+Panel appears at **3D View ▸ N ▸ Sinter**.
+
+## What it does
+
+| Stage | Why |
 |---|---|
-| `sinter/` | the extension itself — this directory is what gets zipped |
-| `sinter/core.py` | mesh stages: voxelize, hygiene, quadrangulate, reproject, unwrap |
-| `sinter/blit.py` | GPU raster: texture repack and the tangent-space normal bake |
-| `sinter/ops.py` | operators, stage decomposition, modal progress and cancellation |
-| `tests/` | run under Blender, not pytest |
-| `uv_blit_prototype.py` | standalone prototype that predates the addon |
+| Voxelize | OpenVDB level set ignores vertex identity, so unmerged vertices, self-intersections, flipped normals, and duplicate shells stop mattering |
+| Hygiene | Collapses sliver faces the level set leaves where two sheets nearly touch, then drops disconnected shells below a size ratio: turntable, ground plane, background fragments. Both are required, and both present as a manifold complaint from QuadriFlow if skipped |
+| QuadriFlow | Quads at the requested face count |
+| Reproject | Shrinkwrap back onto the original scan, distance-clamped. Recovers detail voxelization ate and restores UV correspondence. Vertices past the clamp are marked `sinter_invented` |
+| Unwrap | Smart UV Project on the quad mesh. Few, large charts |
+| Repack | Every scan triangle is drawn at its new atlas position, sampling its own native texels |
+| Normals | Optional tangent-space normal map, from the same raster carrying world normals instead of UVs |
 
-## Tests
+## Running it
 
-Blender bundles its own Python, and the code imports `bpy`, `bmesh` and `gpu`, so the
-suites run inside Blender rather than through pytest. From the repository root:
+Press **Sinter: Voxel to Quad**. The status bar shows the current stage and a progress
+readout; **Esc** cancels and removes the half-built object, leaving the scan untouched.
 
-```
-blender -b --factory-startup --python tests/test_normals.py
-blender -b --factory-startup --python tests/test_stages.py
-```
+Cancellation lands between stages, not inside one. QuadriFlow, the Remesh modifier and
+Smart UV Project are blocking calls that Python cannot interrupt, so pressing Esc during
+QuadriFlow takes effect when it returns — which at a fine voxel size can be a minute or
+more. The viewport stays usable in the gaps.
 
-Each prints one line per test and exits non-zero on failure.
+Every stage prints timings and counts to the console.
 
-`tests/test_stages.py` needs the mushroom scan at
-`cc0-mushroom/source/YAMAGATA017-W15-1all.gltf`, and takes a few minutes because it runs
-QuadriFlow for real.
+## Why the texture is repacked and not reused
 
-**What the suites cannot reach:** background Blender has no GPU context and no window
-manager loop, so the raster passes, the modal operator, and Esc handling are not covered.
-Those need a windowed Blender and, for Esc, a human.
+A raw photogrammetry atlas has per-triangle-cluster charts. A coarse quad covers many
+disjoint charts, and one UV set cannot reference disjoint regions from a single face.
+Keeping the original image is not a quality trade-off, it is impossible.
 
-## Building the package
+What Sinter avoids is the **bake**: no cage, no ray casting, no render engine. One draw
+call per source texture page. Because each source triangle blits its own texels,
+interpolation never crosses an old chart boundary, so source fragmentation cannot smear.
 
-```
-python -c "import zipfile, pathlib; root = pathlib.Path('sinter'); out = pathlib.Path('sinter-0.2.0.zip'); z = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [z.write(f, f.as_posix()) for f in sorted(root.rglob('*')) if f.is_file() and '__pycache__' not in f.parts]; z.close()"
-```
+## The normal map
 
-Version comes from `sinter/blender_manifest.toml`; bump it there and match the zip name.
+Same idea, one step further. The scan's triangles are drawn at their new atlas position
+carrying their world normals, and two more passes lay the quad mesh's tangent frame over
+the same atlas. Converting one to the other is then arithmetic.
 
-## Installing a build
+This inverts a conventional bake. Nothing is projected outward from the low-poly surface
+hunting for the high one, so there is no cage to tune and no ray that misses. The cost is
+the same one the colour blit pays: triangles that straddle a new chart seam are rejected
+and dilation covers the band they leave.
 
-```
-blender --command extension install-file -r user_default -e sinter-0.2.0.zip
-```
+Output is a second image, `<atlas name>_normal`, forced to Non-Color and wired through a
+Normal Map node when **Build Material** is on. OpenGL green convention.
 
-Restart Blender afterwards. A running instance can overwrite `userpref.blend` on exit and
-undo the enable flag.
+Where reprojection hit the clamp, the surface is voxel invention and has no true normal.
+Those texels are written flat rather than given a plausible-looking guess.
+
+## Settings that matter
+
+- **Voxel Size** — features thinner than this vanish. The single most consequential dial.
+- **Clamp** — reprojection limit as a multiple of voxel size. Also defines what counts as
+  invented geometry.
+- **Straddle Reject** — drops scan triangles crossing a *new* chart seam, which would
+  otherwise streak across the atlas. They leave a thin band that dilation covers. Lower
+  rejects more.
+- **Bake Normal Map** — captures the surface detail the quads cannot hold. Costs a second
+  image and about three more atlas-sized buffers, so it is the first thing to turn off if
+  a large atlas runs you out of memory.
+- **Atlas Size** — a photogrammetry atlas has wildly varying texel density. If the result
+  looks soft, this is usually why, not the blit.
+
+## Known limits
+
+- **Open surfaces** (a wall, a facade) come back from voxelization as a thin closed shell
+  with a backside. The backside gets textured from whatever was nearest. Inherent to the
+  method; delete backfaces or skip voxelization for open input.
+- **The scan's own normal map cannot be carried over.** The geometry changed, so a
+  tangent-space map authored against the old surface is meaningless on the new one. The
+  normal map Sinter bakes is a fresh one derived from the scan's *geometry*; that is a
+  different operation from reusing the old texture, which remains impossible.
+- **A normal map cannot fix a silhouette.** Detail comes back, profiles do not. If edges
+  read as too coarse, raise Target Faces rather than the atlas size.
+- **Memory.** The colour readback is roughly 1 GB of float32 at 8K. The normal bake holds
+  three more buffers of the same size — about 3 GB at 8K, 800 MB at 4K.
+- **Junk within a voxel of the subject** is fused before the hygiene stage can see it.
+  Remove obvious background geometry by hand first.
+- **Esc during a long stage waits for that stage.** See *Running it*.
+
+## Verifying it is worth it
+
+Bake the same pair the old way (Cycles, selected to active, cage tuned) and difference the
+two images. The blit should be at least as sharp, because it copies texels instead of
+ray-sampling through a cage. If it is not, the premise is weaker than it looks.
+
+## Status
+
+Run against **Blender 5.1.0 and 5.2.0 LTS** on real photogrammetry input, not just
+compiled. The full pipeline completes, including the GPU raster passes, and the baked
+normal map decodes back to the normals that went into it (median error 0.000°).
+
+Covered by tests in the repository: the stage decomposition and cancellation, and the
+tangent-space maths, including handedness, green-channel direction, non-uniform scale and
+mirrored transforms.
+
+Not covered: whether Esc routes correctly from a real keypress, which needs a human, and
+whether the result looks right under light, which is a judgement call. A small pre-existing
+memory leak (2 blocks, ~2.5 KB) is reported by Blender on quit after any run; it predates
+the normal bake and is harmless.

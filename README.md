@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.1.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.2.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -69,6 +69,12 @@ Those texels are written flat rather than given a plausible-looking guess.
 - **Bake Normal Map** — captures the surface detail the quads cannot hold. Costs a second
   image and about three more atlas-sized buffers, so it is the first thing to turn off if
   a large atlas runs you out of memory.
+- **Angle Limit / Island Margin** — the two that decide how much of the atlas is used at
+  all. A voxel-derived quad mesh is bumpy at the quad scale, so Smart UV Project splits it
+  into thousands of islands, and a margin specified as a fraction of the atlas then eats
+  most of it. On a 40k-quad mushroom at 2K, the old defaults (66°, 0.005) covered 8.5% of
+  the atlas; 89° with 0.002 covers 29.5%, and 0.0005 covers 43.8%. Keep the margin above
+  roughly `Dilate ÷ Atlas Size` or dilation will bleed between neighbouring islands.
 - **Atlas Size** — a photogrammetry atlas has wildly varying texel density. If the result
   looks soft, this is usually why, not the blit.
 

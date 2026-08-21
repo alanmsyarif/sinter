@@ -95,7 +95,10 @@ class SinterSettings(PropertyGroup):
     # --- unwrap ------------------------------------------------------------
     angle_limit: FloatProperty(
         name="Angle Limit",
-        description="Smart UV Project angle limit. Lower makes fewer, larger charts",
+        description=(
+            "Smart UV Project angle limit. HIGHER makes fewer, larger charts. Low "
+            "values shatter a voxel-derived quad mesh into thousands of tiny islands"
+        ),
         default=1.15192,  # 66 degrees
         min=0.0,
         max=1.5708,

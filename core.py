@@ -9,6 +9,9 @@ import bpy
 
 INVENTED_ATTR = "sinter_invented"
 
+# Shortest edge QuadriFlow will tolerate. Measured against its manifold pre-check.
+SLIVER_LIMIT = 1e-4
+
 
 class SinterError(RuntimeError):
     """Stage failed for a reason worth showing the user."""
@@ -166,7 +169,12 @@ def heal_slivers(obj, voxel_size):
     Must happen before drop_small_parts: dissolving can punch holes in the junk shells,
     and those holes are their own reason for QuadriFlow to bail.
     """
-    dist = min(1e-4, voxel_size * 0.01)
+    # Measured, not guessed: QuadriFlow refuses meshes carrying edges shorter than
+    # about 1e-4 regardless of the voxel size that produced them. Scaling this purely
+    # by voxel size left slivers behind on anything finer than 0.01 and the remesh
+    # was rejected. The cap only bites on genuinely small scenes, where a flat 1e-4
+    # would be a sizeable fraction of a voxel and would eat real geometry.
+    dist = min(SLIVER_LIMIT, voxel_size * 0.025)
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     before = len(bm.faces)

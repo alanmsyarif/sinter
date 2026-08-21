@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "sinter"
+version = "0.1.0"
+name = "Sinter"
+tagline = "Quad retopology for raw photogrammetry without a Cycles bake"
+maintainer = "alanmaulanasyarif@gmail.com"
+
+type = "add-on"
+
+# 5.x only. Legacy bl_info add-ons are not used here; this ships as an extension.
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Modeling", "Mesh", "UV"]

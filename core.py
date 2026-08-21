@@ -1,0 +1,280 @@
+"""Mesh stages: voxelize, clean, quadrangulate, reproject, unwrap.
+
+Every stage leaves the source scan untouched. Modifiers are added, evaluated, and
+removed; nothing is applied in place on the user's data.
+"""
+
+import bmesh
+import bpy
+
+INVENTED_ATTR = "sinter_invented"
+
+
+class SinterError(RuntimeError):
+    """Stage failed for a reason worth showing the user."""
+
+
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+
+def _mesh_from_eval(obj, name):
+    """Bake obj's current modifier stack into a fresh, independent object."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    eval_obj = obj.evaluated_get(depsgraph)
+    mesh = bpy.data.meshes.new_from_object(
+        eval_obj, preserve_all_data_layers=True, depsgraph=depsgraph
+    )
+    mesh.name = f"{name}_mesh"
+    new_obj = bpy.data.objects.new(name, mesh)
+    new_obj.matrix_world = obj.matrix_world.copy()
+    collection = obj.users_collection[0] if obj.users_collection else bpy.context.collection
+    collection.objects.link(new_obj)
+    return new_obj
+
+
+def _replace_mesh_from_eval(obj):
+    """Collapse obj's modifier stack into its own mesh data, in place."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    new_mesh = bpy.data.meshes.new_from_object(
+        obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
+    )
+    old_mesh = obj.data
+    obj.modifiers.clear()
+    obj.data = new_mesh
+    new_mesh.name = old_mesh.name
+    if old_mesh.users == 0:
+        bpy.data.meshes.remove(old_mesh)
+
+
+class _Selection:
+    """Make one object the sole active selection, then put things back."""
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __enter__(self):
+        view_layer = bpy.context.view_layer
+        self.prev_active = view_layer.objects.active
+        self.prev_selected = [o for o in bpy.context.selected_objects]
+        for o in self.prev_selected:
+            o.select_set(False)
+        self.obj.select_set(True)
+        view_layer.objects.active = self.obj
+        return self.obj
+
+    def __exit__(self, *exc):
+        view_layer = bpy.context.view_layer
+        self.obj.select_set(False)
+        for o in self.prev_selected:
+            try:
+                o.select_set(True)
+            except ReferenceError:
+                pass
+        try:
+            view_layer.objects.active = self.prev_active
+        except ReferenceError:
+            pass
+        return False
+
+
+# ----------------------------------------------------------------------------
+# stages
+# ----------------------------------------------------------------------------
+
+def voxelize(scan, voxel_size, adaptivity, name):
+    """OpenVDB level set remesh.
+
+    This is the stage that makes raw photogrammetry usable: a level set has no
+    concept of vertex identity, so unmerged vertices, self-intersections, flipped
+    normals, and duplicate shells all stop mattering. Output is manifold, which is
+    also what QuadriFlow needs in order not to fall over.
+
+    Open surfaces come back as a thin closed shell with a backside. That is inherent
+    to the method, not a bug here.
+    """
+    mod = scan.modifiers.new("sinter_voxel", 'REMESH')
+    mod.mode = 'VOXEL'
+    mod.voxel_size = voxel_size
+    mod.adaptivity = adaptivity
+    mod.use_smooth_shade = False
+    try:
+        bpy.context.view_layer.update()
+        return _mesh_from_eval(scan, name)
+    finally:
+        scan.modifiers.remove(mod)
+
+
+def drop_small_parts(obj, min_ratio):
+    """Delete disconnected shells below min_ratio of the largest, by vertex count.
+
+    Run on the voxelized mesh, not the raw scan: the scan can carry thousands of
+    fragments and tens of millions of vertices, while the voxel output is small
+    enough for a Python traversal. Junk that sat within a voxel of the subject has
+    already been fused by then and cannot be recovered here.
+    """
+    if min_ratio <= 0.0:
+        return 0
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+
+    seen = bytearray(len(bm.verts))
+    components = []
+    for vert in bm.verts:
+        if seen[vert.index]:
+            continue
+        stack = [vert]
+        seen[vert.index] = 1
+        group = []
+        while stack:
+            current = stack.pop()
+            group.append(current)
+            for edge in current.link_edges:
+                other = edge.other_vert(current)
+                if not seen[other.index]:
+                    seen[other.index] = 1
+                    stack.append(other)
+        components.append(group)
+
+    if len(components) < 2:
+        bm.free()
+        return 0
+
+    biggest = max(len(g) for g in components)
+    doomed = [v for g in components if len(g) < min_ratio * biggest for v in g]
+    dropped = sum(1 for g in components if len(g) < min_ratio * biggest)
+
+    if doomed:
+        bmesh.ops.delete(bm, geom=doomed, context='VERTS')
+        bm.to_mesh(obj.data)
+        obj.data.update()
+    bm.free()
+    return dropped
+
+
+def quadrangulate(obj, target_faces, preserve_sharp, preserve_boundary, seed):
+    """QuadriFlow, via the built-in operator. Operates in place on obj."""
+    with _Selection(obj):
+        try:
+            result = bpy.ops.object.quadriflow_remesh(
+                mode='FACES',
+                target_faces=int(target_faces),
+                use_mesh_symmetry=False,
+                use_preserve_sharp=bool(preserve_sharp),
+                use_preserve_boundary=bool(preserve_boundary),
+                smooth_normals=False,
+                seed=int(seed),
+            )
+        except (RuntimeError, TypeError) as exc:
+            raise SinterError(f"QuadriFlow failed: {exc}") from exc
+    if 'FINISHED' not in result:
+        raise SinterError("QuadriFlow did not finish; try a different target face count")
+    return len(obj.data.polygons)
+
+
+def reproject_to_scan(quad, scan, clamp):
+    """Pull the quad mesh back onto the true scan surface, distance-limited.
+
+    Shrinkwrap PROJECT along vertex normals in both directions, with project_limit
+    as the clamp. Vertices whose nearest scan surface is further than the clamp are
+    left sitting on the voxel approximation, which is exactly the geometry the scan
+    never had.
+    """
+    mod = quad.modifiers.new("sinter_reproject", 'SHRINKWRAP')
+    mod.target = scan
+    mod.wrap_method = 'PROJECT'
+    mod.wrap_mode = 'ON_SURFACE'
+    mod.use_negative_direction = True
+    mod.use_positive_direction = True
+    mod.use_project_x = False
+    mod.use_project_y = False
+    mod.use_project_z = False
+    mod.project_limit = clamp
+    bpy.context.view_layer.update()
+    _replace_mesh_from_eval(quad)
+
+
+def mark_invented(quad, scan, clamp):
+    """Flag quad vertices with no scan surface within clamp distance.
+
+    Written as a BOOLEAN point attribute so it survives into geometry nodes and the
+    shader, and so the repack stage can decide what to paint there.
+    """
+    mesh = quad.data
+    existing = mesh.attributes.get(INVENTED_ATTR)
+    if existing is not None:
+        mesh.attributes.remove(existing)
+    attr = mesh.attributes.new(INVENTED_ATTR, 'BOOLEAN', 'POINT')
+
+    quad_matrix = quad.matrix_world
+    scan_matrix = scan.matrix_world
+    scan_inverse = scan_matrix.inverted()
+
+    values = []
+    for vert in mesh.vertices:
+        world = quad_matrix @ vert.co
+        hit, location, _normal, _index = scan.closest_point_on_mesh(scan_inverse @ world)
+        if not hit:
+            values.append(True)
+            continue
+        values.append(((scan_matrix @ location) - world).length > clamp)
+
+    attr.data.foreach_set("value", values)
+    return sum(values)
+
+
+def unwrap(quad, uv_name, angle_limit, island_margin):
+    """Fresh Smart UV Project on the quad mesh.
+
+    The new atlas wants few, large charts. Source chart fragmentation is handled by
+    the repack stage, but every new chart seam costs a band of rejected triangles,
+    so a lower angle limit is usually the better trade here.
+    """
+    mesh = quad.data
+    existing = mesh.uv_layers.get(uv_name)
+    if existing is not None:
+        mesh.uv_layers.remove(existing)
+    mesh.uv_layers.new(name=uv_name)
+    mesh.uv_layers.active = mesh.uv_layers[uv_name]
+
+    with _Selection(quad):
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.smart_project(
+                angle_limit=angle_limit,
+                island_margin=island_margin,
+                correct_aspect=True,
+                scale_to_bounds=False,
+            )
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def build_material(quad, image, uv_name):
+    """Principled material wired to the repacked atlas through the new UV layer."""
+    material = bpy.data.materials.new(f"{quad.name}_mat")
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes, links = tree.nodes, tree.links
+
+    principled = next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if principled is None:
+        principled = nodes.new('ShaderNodeBsdfPrincipled')
+
+    uv_node = nodes.new('ShaderNodeUVMap')
+    uv_node.uv_map = uv_name
+    uv_node.location = (principled.location.x - 700, principled.location.y)
+
+    tex_node = nodes.new('ShaderNodeTexImage')
+    tex_node.image = image
+    tex_node.location = (principled.location.x - 500, principled.location.y)
+
+    links.new(uv_node.outputs["UV"], tex_node.inputs["Vector"])
+    links.new(tex_node.outputs["Color"], principled.inputs["Base Color"])
+
+    quad.data.materials.clear()
+    quad.data.materials.append(material)
+    return material

@@ -1,70 +1,53 @@
-# Sinter
+# sinter — repository
 
-Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.x.
+Source for the Sinter Blender extension. User-facing documentation lives in
+[`sinter/README.md`](sinter/README.md), which ships inside the package; this file covers
+working on it.
 
-## Install
+## Layout
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.1.0.zip`.
-Panel appears at **3D View ▸ N ▸ Sinter**.
-
-## What it does
-
-| Stage | Why |
+| Path | |
 |---|---|
-| Voxelize | OpenVDB level set ignores vertex identity, so unmerged vertices, self-intersections, flipped normals, and duplicate shells stop mattering. Also the only reliable way to feed QuadriFlow input it will not choke on |
-| Hygiene | Collapses sliver faces the level set leaves where two sheets nearly touch, then drops disconnected shells below a size ratio: turntable, ground plane, background fragments. Both are required: QuadriFlow refuses a mesh with either, and reports both as a manifold problem |
-| QuadriFlow | Quads at the requested face count |
-| Reproject | Shrinkwrap back onto the original scan, distance-clamped. Recovers detail voxelization ate and restores UV correspondence. Vertices past the clamp are marked `sinter_invented` |
-| Unwrap | Smart UV Project on the quad mesh. Few, large charts |
-| Repack | Every scan triangle is drawn at its new atlas position, sampling its own native texels |
-| Normals | Optional tangent-space normal map. The same raster, carrying the scan's world normals instead of its UVs, resolved against the quad mesh's tangent frame |
+| `sinter/` | the extension itself — this directory is what gets zipped |
+| `sinter/core.py` | mesh stages: voxelize, hygiene, quadrangulate, reproject, unwrap |
+| `sinter/blit.py` | GPU raster: texture repack and the tangent-space normal bake |
+| `sinter/ops.py` | operators, stage decomposition, modal progress and cancellation |
+| `tests/` | run under Blender, not pytest |
+| `uv_blit_prototype.py` | standalone prototype that predates the addon |
 
-## Why the texture is repacked and not reused
+## Tests
 
-A raw photogrammetry atlas has per-triangle-cluster charts. A coarse quad covers many
-disjoint charts, and one UV set cannot reference disjoint regions from a single face.
-Keeping the original image is not a quality trade-off, it is impossible.
+Blender bundles its own Python, and the code imports `bpy`, `bmesh` and `gpu`, so the
+suites run inside Blender rather than through pytest. From the repository root:
 
-What Sinter avoids is the **bake**: no cage, no ray casting, no render engine. One draw
-call per source texture page. Because each source triangle blits its own texels,
-interpolation never crosses an old chart boundary, so source fragmentation cannot smear.
+```
+blender -b --factory-startup --python tests/test_normals.py
+blender -b --factory-startup --python tests/test_stages.py
+```
 
-## Settings that matter
+Each prints one line per test and exits non-zero on failure.
 
-- **Voxel Size** — features thinner than this vanish. The single most consequential dial.
-- **Clamp** — reprojection limit as a multiple of voxel size. Also defines what counts as
-  invented geometry.
-- **Straddle Reject** — drops scan triangles crossing a *new* chart seam, which would
-  otherwise streak across the atlas. They leave a thin band that dilation covers. Lower
-  rejects more.
-- **Bake Normal Map** — captures the scan's surface detail the quads cannot hold. Costs a
-  second image and about three more atlas-sized buffers, so it is the setting to turn off
-  first if 8K runs you out of memory. Silhouettes are still quad-limited; a normal map
-  cannot fix a profile.
-- **Atlas Size** — a photogrammetry atlas has wildly varying texel density. If the result
-  looks soft, this is usually why, not the blit.
+`tests/test_stages.py` needs the mushroom scan at
+`cc0-mushroom/source/YAMAGATA017-W15-1all.gltf`, and takes a few minutes because it runs
+QuadriFlow for real.
 
-## Known limits
+**What the suites cannot reach:** background Blender has no GPU context and no window
+manager loop, so the raster passes, the modal operator, and Esc handling are not covered.
+Those need a windowed Blender and, for Esc, a human.
 
-- **Open surfaces** (a wall, a facade) come back from voxelization as a thin closed shell
-  with a backside. The backside gets textured from whatever was nearest. Inherent to the
-  method; delete backfaces or skip voxelization for open input.
-- **The scan's own normal map cannot be carried over.** The geometry changed, so a
-  tangent-space map authored against the old surface is meaningless on the new one.
-  Sinter bakes a *fresh* one instead, from the scan's geometry (see below); that is a
-  different operation from reusing the old texture, which remains impossible.
-- **8K readback** allocates roughly 1 GB of float32. Expect a pause.
-- **Junk within a voxel of the subject** is fused before the hygiene stage can see it.
-  Remove obvious background geometry by hand first.
+## Building the package
 
-## Verifying it is worth it
+```
+python -c "import zipfile, pathlib; root = pathlib.Path('sinter'); out = pathlib.Path('sinter-0.2.0.zip'); z = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [z.write(f, f.as_posix()) for f in sorted(root.rglob('*')) if f.is_file() and '__pycache__' not in f.parts]; z.close()"
+```
 
-Bake the same pair the old way (Cycles, selected to active, cage tuned) and difference the
-two images. The blit should be at least as sharp, because it copies texels instead of
-ray-sampling through a cage. If it is not, the premise is weaker than it looks.
+Version comes from `sinter/blender_manifest.toml`; bump it there and match the zip name.
 
-## Status
+## Installing a build
 
-Written against the Blender 5.x API but **not yet run in Blender**. Every module compiles
-and passes a static check; the runtime path is unverified. Watch the console, every stage
-prints timings and counts.
+```
+blender --command extension install-file -r user_default -e sinter-0.2.0.zip
+```
+
+Restart Blender afterwards. A running instance can overwrite `userpref.blend` on exit and
+undo the enable flag.

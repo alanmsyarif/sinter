@@ -418,7 +418,6 @@ def rasterize(corner_new, corner_old, tri_material, images, size):
     """
     shader = _blit_shader()
     offscreen = _offscreen(size)
-    live_textures = []
     skipped = 0
     drawn_pages = 0
 
@@ -442,7 +441,6 @@ def rasterize(corner_new, corner_old, tri_material, images, size):
                 sources = corner_old[corners]
 
                 texture = gpu.texture.from_image(image)
-                live_textures.append(texture)
                 shader.uniform_sampler("src_tex", texture)
                 batch_for_shader(
                     shader, 'TRIS',
@@ -451,6 +449,11 @@ def rasterize(corner_new, corner_old, tri_material, images, size):
                 drawn_pages += 1
                 print(f"[sinter] page mat[{material_index}] -> '{image.name}' "
                       f"({len(positions) // 3:,} tris, {image.size[0]}x{image.size[1]})")
+
+                # Photogrammetry pages run to 6382x6382. Held together they were the
+                # single largest thing in the process; the draw above is immediate,
+                # so each one can go as soon as it has been used.
+                del texture, positions, sources
 
             buffer = framebuffer.read_color(0, 0, size, size, 4, 0, 'FLOAT')
     finally:
@@ -676,8 +679,12 @@ def bake_normal_map(quad, new_uv, corner_new, corner_normal, size, settings):
     frame_n = rasterize_vectors(corner_low_uv, low_normal, low_ones, size)
 
     encoded = to_tangent_space(high[:, :3], frame_t[:, :3], frame_t[:, 3], frame_n[:, :3])
-
     covered = (high[:, 3] > 0.0) & (frame_n[:, 3] > 0.0)
+
+    # Three atlas-sized readbacks, ~800 MB at 4K. Nothing below needs them, and
+    # dilation is about to allocate again.
+    del high, frame_t, frame_n
+
     rgba = np.empty((size * size, 4), dtype=np.float32)
     rgba[:, :3] = encoded
     rgba[:, 3] = covered.astype(np.float32)
@@ -703,15 +710,22 @@ def dilate(rgba, size, iterations):
     image = rgba.reshape(size, size, 4)
     neighbours = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
 
+    # Allocated once and cleared per pass. At 4K these are 200 MB and 67 MB, and the
+    # loop used to throw away a fresh pair every iteration.
+    accumulated = np.zeros((size, size, 3), dtype=np.float32)
+    count = np.zeros((size, size), dtype=np.float32)
+
     for _ in range(iterations):
         mask = image[..., 3] > 0.0
         if mask.all():
             break
-        accumulated = np.zeros((size, size, 3), dtype=np.float32)
-        count = np.zeros((size, size), dtype=np.float32)
+        accumulated.fill(0.0)
+        count.fill(0.0)
         for dy, dx in neighbours:
-            shifted = np.roll(np.roll(image[..., :3], dy, axis=0), dx, axis=1)
-            shifted_mask = np.roll(np.roll(mask, dy, axis=0), dx, axis=1).astype(np.float32)
+            # One roll over both axes instead of two nested ones: same wrap, half
+            # the temporaries.
+            shifted = np.roll(image[..., :3], (dy, dx), axis=(0, 1))
+            shifted_mask = np.roll(mask, (dy, dx), axis=(0, 1)).astype(np.float32)
             accumulated += shifted * shifted_mask[..., None]
             count += shifted_mask
         fill = (~mask) & (count > 0.0)

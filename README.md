@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.0.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.1.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -88,6 +88,30 @@ Those texels are written flat rather than given a plausible-looking guess.
 - **Junk within a voxel of the subject** is fused before the hygiene stage can see it.
   Remove obvious background geometry by hand first.
 - **Esc during a long stage waits for that stage.** See *Running it*.
+
+## Performance
+
+Measured on a 918k-triangle scan, voxel 0.01, 4K atlas, normal bake on:
+
+| stage | time |
+|---|---|
+| voxelize | ~4s |
+| hygiene | ~5s |
+| **quadriflow** | **~58s** |
+| reproject + unwrap | <1s |
+| repack + normals | ~51s |
+
+Two things dominate. Repack scales with atlas area — 4K without the normal bake is
+about half, 1K about a seventh — so that is the dial to reach for.
+
+QuadriFlow's minute is not reducible from an add-on. It is a blocking call inside
+Blender, and Blender's own background-job path for it cannot be driven from Python:
+invoked that way it returns immediately and then never completes. So Blender will grey
+out and Windows will say "not responding" for roughly that minute. Nothing is wrong.
+
+Peak memory is around 8 GB on that input, most of it Blender's own OpenVDB grid during
+voxelize (about 2.7 GB) and the hygiene bmesh (about 1.2 GB), neither of which the
+add-on controls. A coarser Voxel Size is the only real lever, and it changes the result.
 
 ## Verifying it is worth it
 

@@ -12,6 +12,13 @@ from .core import SinterError
 
 NEW_UV = "sinter_uv"
 
+# Stage order. Each name is both the label the status bar shows and the _Run method
+# the operator calls for that tick.
+_STAGES = (
+    "voxelize", "hygiene", "quadriflow",
+    "reproject", "unwrap", "repack", "finish",
+)
+
 
 def _resolve_scan(context):
     settings = context.scene.sinter
@@ -23,6 +30,116 @@ def _resolve_scan(context):
     return scan
 
 
+class _Run:
+    """One pipeline run, split so a modal operator can drive it a stage at a time.
+
+    The only real difference from doing the whole thing in one call is that results
+    ride on the instance instead of in locals. Nothing here touches the scan: every
+    stage builds up self.quad, so cancelling is just throwing that away.
+    """
+
+    def __init__(self, context):
+        self.settings = context.scene.sinter
+        self.scan = _resolve_scan(context)
+        self.clamp = self.settings.clamp_ratio * self.settings.voxel_size
+        self.quad = None
+        self.image = None
+        self.normal_image = None
+        self.stats = None
+        self.faces = 0
+        self.invented = 0
+        self.started = time.perf_counter()
+        self._marker = self.started
+        print(f"[sinter] --- run on '{self.scan.name}' ---")
+
+    # --- stages -------------------------------------------------------------
+
+    def voxelize(self):
+        self._mark()
+        self.quad = core.voxelize(
+            self.scan, self.settings.voxel_size, self.settings.voxel_adaptivity,
+            name=f"{self.scan.name}_quad",
+        )
+        print(f"[sinter] voxelize   {len(self.quad.data.polygons):,} faces {self._since()}")
+
+    def hygiene(self):
+        self._mark()
+        slivers = core.heal_slivers(self.quad, self.settings.voxel_size)
+        dropped = core.drop_small_parts(self.quad, self.settings.min_part_ratio)
+        if slivers or dropped:
+            print(f"[sinter] hygiene    collapsed {slivers:,} sliver faces, "
+                  f"dropped {dropped} loose shells {self._since()}")
+
+    def quadriflow(self):
+        self._mark()
+        self.faces = core.quadrangulate(
+            self.quad, self.settings.target_faces, self.settings.preserve_sharp,
+            self.settings.preserve_boundary, self.settings.quad_seed,
+        )
+        print(f"[sinter] quadriflow {self.faces:,} faces {self._since()}")
+
+    def reproject(self):
+        if not self.settings.reproject:
+            return
+        self._mark()
+        core.reproject_to_scan(self.quad, self.scan, self.clamp)
+        self.invented = core.mark_invented(self.quad, self.scan, self.clamp)
+        print(f"[sinter] reproject  clamp {self.clamp:.4f}, "
+              f"{self.invented:,} invented verts {self._since()}")
+
+    def unwrap(self):
+        self._mark()
+        core.unwrap(self.quad, NEW_UV, self.settings.angle_limit,
+                    self.settings.island_margin)
+        print(f"[sinter] unwrap     {self._since()}")
+
+    def repack(self):
+        self._mark()
+        self.image, self.normal_image, self.stats = blit.repack(
+            self.scan, self.quad, NEW_UV, self.settings
+        )
+        print(f"[sinter] repack     {self.stats['triangles']:,} scan tris, "
+              f"{self.stats['rejected']:,} straddlers rejected, "
+              f"{self.stats['coverage'] * 100:.1f}% coverage {self._since()}")
+
+    def finish(self):
+        if self.settings.build_material:
+            core.build_material(self.quad, self.image, NEW_UV, self.normal_image)
+        if self.settings.hide_scan:
+            self.scan.hide_set(True)
+        self.settings.last_result = self.quad
+        bpy.context.view_layer.objects.active = self.quad
+
+    # --- cancellation -------------------------------------------------------
+
+    def abandon(self):
+        """Throw away the half-built result.
+
+        The scan is never modified and hide_scan only happens in finish(), so the
+        partial quad object is the entire footprint of an interrupted run.
+        """
+        if self.quad is None:
+            return
+        mesh = self.quad.data
+        bpy.data.objects.remove(self.quad, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        self.quad = None
+
+    def summary(self):
+        return (f"{self.faces:,} quads, {self.stats['coverage'] * 100:.0f}% atlas "
+                f"coverage, {self.invented:,} invented verts, "
+                f"{time.perf_counter() - self.started:.1f}s")
+
+    # --- timing -------------------------------------------------------------
+
+    def _mark(self):
+        self._marker = time.perf_counter()
+
+    def _since(self):
+        return f"({time.perf_counter() - self._marker:.2f}s)"
+
+
 class SINTER_OT_run(Operator):
     bl_idname = "sinter.run"
     bl_label = "Sinter: Voxel to Quad"
@@ -32,73 +149,33 @@ class SINTER_OT_run(Operator):
     )
     bl_options = {'REGISTER', 'UNDO'}
 
+    # Class-level, not a scene property: a second run would fight the first over the
+    # same object and settings. Kept off the scene on purpose, so a crash cannot leave
+    # a saved .blend permanently refusing to run.
+    _active = False
+
+    _timer = None
+    _run = None
+    _index = 0
+
     @classmethod
     def poll(cls, context):
+        if cls._active:
+            return False
         settings = getattr(context.scene, "sinter", None)
         if settings is None:
             return False
         candidate = settings.scan or context.active_object
         return candidate is not None and candidate.type == 'MESH'
 
+    # --- blocking path ------------------------------------------------------
+    # Scripts, headless runs, anything with no event loop to tick a timer.
+
     def execute(self, context):
-        settings = context.scene.sinter
-        started = time.perf_counter()
-
         try:
-            scan = _resolve_scan(context)
-            clamp = settings.clamp_ratio * settings.voxel_size
-
-            print(f"[sinter] --- run on '{scan.name}' ---")
-
-            marker = time.perf_counter()
-            quad = core.voxelize(
-                scan, settings.voxel_size, settings.voxel_adaptivity,
-                name=f"{scan.name}_quad",
-            )
-            print(f"[sinter] voxelize   {len(quad.data.polygons):,} faces "
-                  f"({time.perf_counter() - marker:.2f}s)")
-
-            marker = time.perf_counter()
-            dropped = core.drop_small_parts(quad, settings.min_part_ratio)
-            if dropped:
-                print(f"[sinter] hygiene    dropped {dropped} loose shells "
-                      f"({time.perf_counter() - marker:.2f}s)")
-
-            marker = time.perf_counter()
-            faces = core.quadrangulate(
-                quad, settings.target_faces, settings.preserve_sharp,
-                settings.preserve_boundary, settings.quad_seed,
-            )
-            print(f"[sinter] quadriflow {faces:,} faces "
-                  f"({time.perf_counter() - marker:.2f}s)")
-
-            invented = 0
-            if settings.reproject:
-                marker = time.perf_counter()
-                core.reproject_to_scan(quad, scan, clamp)
-                invented = core.mark_invented(quad, scan, clamp)
-                print(f"[sinter] reproject  clamp {clamp:.4f}, {invented:,} invented verts "
-                      f"({time.perf_counter() - marker:.2f}s)")
-
-            marker = time.perf_counter()
-            core.unwrap(quad, NEW_UV, settings.angle_limit, settings.island_margin)
-            print(f"[sinter] unwrap     ({time.perf_counter() - marker:.2f}s)")
-
-            marker = time.perf_counter()
-            image, stats = blit.repack(scan, quad, NEW_UV, settings)
-            print(f"[sinter] repack     {stats['triangles']:,} scan tris, "
-                  f"{stats['rejected']:,} straddlers rejected, "
-                  f"{stats['coverage'] * 100:.1f}% coverage "
-                  f"({time.perf_counter() - marker:.2f}s)")
-
-            if settings.build_material:
-                core.build_material(quad, image, NEW_UV)
-            if settings.hide_scan:
-                scan.hide_set(True)
-
-            settings.last_result = quad
-            context.view_layer.objects.active = quad
-
+            run = _Run(context)
+            for name in _STAGES:
+                getattr(run, name)()
         except SinterError as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -108,12 +185,95 @@ class SINTER_OT_run(Operator):
             self.report({'ERROR'}, f"{type(exc).__name__}: {exc}")
             return {'CANCELLED'}
 
-        elapsed = time.perf_counter() - started
-        self.report(
-            {'INFO'},
-            f"{faces:,} quads, {stats['coverage'] * 100:.0f}% atlas coverage, "
-            f"{invented:,} invented verts, {elapsed:.1f}s",
+        self.report({'INFO'}, run.summary())
+        return {'FINISHED'}
+
+    # --- modal path ---------------------------------------------------------
+    # One stage per timer tick. Esc lands between stages: the long stages are
+    # blocking C calls (QuadriFlow, the Remesh modifier, Smart UV Project) and
+    # Python does not get a look in while one of them is running.
+
+    def invoke(self, context, event):
+        try:
+            self._run = _Run(context)
+        except SinterError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+        self._index = 0
+        SINTER_OT_run._active = True
+        settings = context.scene.sinter
+        settings.running = True
+        settings.running_stage = _STAGES[0]
+
+        wm = context.window_manager
+        wm.progress_begin(0, len(_STAGES))
+        self._timer = wm.event_timer_add(0.05, window=context.window)
+        wm.modal_handler_add(self)
+        self._announce(context)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS':
+            print("[sinter] cancelled")
+            self.report({'WARNING'}, "Sinter: cancelled")
+            return self._stop(context, keep=False)
+
+        if event.type != 'TIMER':
+            # leave the viewport usable in the gaps between stages
+            return {'PASS_THROUGH'}
+
+        try:
+            getattr(self._run, _STAGES[self._index])()
+        except SinterError as exc:
+            self.report({'ERROR'}, str(exc))
+            return self._stop(context, keep=False)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            self.report({'ERROR'}, f"{type(exc).__name__}: {exc}")
+            return self._stop(context, keep=False)
+
+        self._index += 1
+        context.window_manager.progress_update(self._index)
+
+        if self._index >= len(_STAGES):
+            self.report({'INFO'}, self._run.summary())
+            return self._stop(context, keep=True)
+
+        context.scene.sinter.running_stage = _STAGES[self._index]
+        self._announce(context)
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        """Blender pulling the operator out from under us, e.g. on file load."""
+        self._stop(context, keep=False)
+
+    def _announce(self, context):
+        context.workspace.status_text_set(
+            f"Sinter: {_STAGES[self._index]} "
+            f"({self._index + 1}/{len(_STAGES)})  -  Esc to cancel"
         )
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+    def _stop(self, context, keep):
+        wm = context.window_manager
+        if self._timer is not None:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        wm.progress_end()
+        context.workspace.status_text_set(None)
+
+        SINTER_OT_run._active = False
+        settings = context.scene.sinter
+        settings.running = False
+        settings.running_stage = ""
+
+        if not keep:
+            self._run.abandon()
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -142,9 +302,9 @@ class SINTER_OT_repack(Operator):
             if NEW_UV not in quad.data.uv_layers:
                 raise SinterError(f"'{quad.name}' has no '{NEW_UV}' layer; run the full pipeline")
 
-            image, stats = blit.repack(scan, quad, NEW_UV, settings)
+            image, normal_image, stats = blit.repack(scan, quad, NEW_UV, settings)
             if settings.build_material:
-                core.build_material(quad, image, NEW_UV)
+                core.build_material(quad, image, NEW_UV, normal_image)
 
         except SinterError as exc:
             self.report({'ERROR'}, str(exc))

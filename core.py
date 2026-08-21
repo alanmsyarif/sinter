@@ -154,6 +154,64 @@ def drop_small_parts(obj, min_ratio):
     return dropped
 
 
+def heal_slivers(obj, voxel_size):
+    """Collapse the near-degenerate geometry the level set leaves at pinch points.
+
+    Where two surface sheets pass within a fraction of a voxel of each other, OpenVDB
+    emits faces whose corners sit microns apart. Nothing standard flags them: the mesh
+    is closed, every edge has exactly two faces, no vertex is a bowtie, and
+    mesh.validate() reports no change. QuadriFlow refuses the mesh anyway, and blames
+    it on manifoldness. Collapsing the slivers is what actually lets it run.
+
+    Must happen before drop_small_parts: dissolving can punch holes in the junk shells,
+    and those holes are their own reason for QuadriFlow to bail.
+    """
+    dist = min(1e-4, voxel_size * 0.01)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    before = len(bm.faces)
+    bmesh.ops.dissolve_degenerate(bm, dist=dist, edges=bm.edges)
+    removed = before - len(bm.faces)
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+    return removed
+
+
+def _rejection_stats(obj):
+    """What QuadriFlow is likely objecting to, in the terms it will not tell you."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+
+    seen = bytearray(len(bm.verts))
+    shells = 0
+    for vert in bm.verts:
+        if seen[vert.index]:
+            continue
+        shells += 1
+        stack = [vert]
+        seen[vert.index] = 1
+        while stack:
+            current = stack.pop()
+            for edge in current.link_edges:
+                other = edge.other_vert(current)
+                if not seen[other.index]:
+                    seen[other.index] = 1
+                    stack.append(other)
+
+    stats = {
+        "shells": shells,
+        "boundary": sum(1 for e in bm.edges if len(e.link_faces) == 1),
+        "overused": sum(1 for e in bm.edges if len(e.link_faces) > 2),
+        "wire": sum(1 for e in bm.edges if not e.link_faces),
+        "slivers": sum(1 for e in bm.edges if e.calc_length() < 1e-4),
+        "faces": len(bm.faces),
+    }
+    bm.free()
+    return stats
+
+
 def quadrangulate(obj, target_faces, preserve_sharp, preserve_boundary, seed):
     """QuadriFlow, via the built-in operator. Operates in place on obj."""
     with _Selection(obj):
@@ -170,7 +228,19 @@ def quadrangulate(obj, target_faces, preserve_sharp, preserve_boundary, seed):
         except (RuntimeError, TypeError) as exc:
             raise SinterError(f"QuadriFlow failed: {exc}") from exc
     if 'FINISHED' not in result:
-        raise SinterError("QuadriFlow did not finish; try a different target face count")
+        # CANCELLED means Blender rejected the mesh before solving anything. It is
+        # always the manifold-and-consistent-normals gate, never the face count: the
+        # operator returns identically for targets from 16 to 500000. Saying
+        # otherwise sends people to a dial that cannot move this.
+        s = _rejection_stats(obj)
+        raise SinterError(
+            "QuadriFlow rejected the mesh before remeshing (Blender: needs to be "
+            "manifold with consistently wound normals). Target face count is not the "
+            f"cause. Mesh has {s['faces']:,} faces, {s['shells']} disconnected shells, "
+            f"{s['slivers']:,} sliver edges, {s['boundary']:,} boundary edges, "
+            f"{s['overused']:,} edges on 3+ faces. Raise Voxel Size, or lower "
+            "'Drop Parts Below' so fewer shells survive."
+        )
     return len(obj.data.polygons)
 
 
@@ -253,7 +323,7 @@ def unwrap(quad, uv_name, angle_limit, island_margin):
             bpy.ops.object.mode_set(mode='OBJECT')
 
 
-def build_material(quad, image, uv_name):
+def build_material(quad, image, uv_name, normal_image=None):
     """Principled material wired to the repacked atlas through the new UV layer."""
     material = bpy.data.materials.new(f"{quad.name}_mat")
     material.use_nodes = True
@@ -274,6 +344,19 @@ def build_material(quad, image, uv_name):
 
     links.new(uv_node.outputs["UV"], tex_node.inputs["Vector"])
     links.new(tex_node.outputs["Color"], principled.inputs["Base Color"])
+
+    if normal_image is not None:
+        normal_tex = nodes.new('ShaderNodeTexImage')
+        normal_tex.image = normal_image   # already Non-Color; re-assigning clears it
+        normal_tex.location = (principled.location.x - 500, principled.location.y - 350)
+
+        normal_map = nodes.new('ShaderNodeNormalMap')
+        normal_map.uv_map = uv_name
+        normal_map.location = (principled.location.x - 250, principled.location.y - 350)
+
+        links.new(uv_node.outputs["UV"], normal_tex.inputs["Vector"])
+        links.new(normal_tex.outputs["Color"], normal_map.inputs["Color"])
+        links.new(normal_map.outputs["Normal"], principled.inputs["Normal"])
 
     quad.data.materials.clear()
     quad.data.materials.append(material)

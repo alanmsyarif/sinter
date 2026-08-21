@@ -159,6 +159,16 @@ class SinterSettings(PropertyGroup):
         min=0.0,
         max=1.0,
     )
+    bake_normal: BoolProperty(
+        name="Bake Normal Map",
+        description=(
+            "Also bake a tangent-space normal map carrying the scan's surface detail. "
+            "Uses the same raster as the colour repack, not a Cycles bake. Costs a "
+            "second image and roughly three more atlas-sized buffers"
+        ),
+        default=True,
+    )
+
     out_image_name: StringProperty(
         name="Image Name",
         description="Name of the repacked image datablock",
@@ -184,6 +194,16 @@ class SinterSettings(PropertyGroup):
     )
 
     # --- run state ---------------------------------------------------------
+    running: BoolProperty(
+        name="Running",
+        description="A full pipeline run is in progress",
+        default=False,
+    )
+    running_stage: StringProperty(
+        name="Stage",
+        description="Stage the current run is working on",
+        default="",
+    )
     last_result: PointerProperty(
         name="Last Result",
         description="Quad object produced by the most recent run",

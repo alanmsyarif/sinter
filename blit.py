@@ -75,6 +75,46 @@ void main()
 }
 """
 
+_VECTOR_VERT = """
+void main()
+{
+    value = value_in;
+    aux = aux_in;
+    gl_Position = vec4(pos_new_uv * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+_VECTOR_FRAG = """
+void main()
+{
+    FragColor = vec4(value, aux);
+}
+"""
+
+_LEGACY_VECTOR_VERT = """
+in vec2 pos_new_uv;
+in vec3 value_in;
+in float aux_in;
+out vec3 value;
+out float aux;
+void main()
+{
+    value = value_in;
+    aux = aux_in;
+    gl_Position = vec4(pos_new_uv * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+_LEGACY_VECTOR_FRAG = """
+in vec3 value;
+in float aux;
+out vec4 FragColor;
+void main()
+{
+    FragColor = vec4(value, aux);
+}
+"""
+
 _LEGACY_MASK_VERT = """
 in vec2 pos_new_uv;
 in float flag_in;
@@ -145,6 +185,26 @@ def _mask_shader():
         return _legacy_shader("mask", _LEGACY_MASK_VERT, _LEGACY_MASK_FRAG, exc)
 
 
+def _vector_shader():
+    """Interpolate a vec3 plus one scalar. Carries world normals, tangents, and the
+    bitangent sign, which is why the spare channel exists at all."""
+    try:
+        iface = gpu.types.GPUStageInterfaceInfo("sinter_vector_iface")
+        iface.smooth('VEC3', "value")
+        iface.smooth('FLOAT', "aux")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.vertex_in(0, 'VEC2', "pos_new_uv")
+        info.vertex_in(1, 'VEC3', "value_in")
+        info.vertex_in(2, 'FLOAT', "aux_in")
+        info.vertex_out(iface)
+        info.fragment_out(0, 'VEC4', "FragColor")
+        info.vertex_source(_VECTOR_VERT)
+        info.fragment_source(_VECTOR_FRAG)
+        return gpu.shader.create_from_info(info)
+    except Exception as exc:
+        return _legacy_shader("vector", _LEGACY_VECTOR_VERT, _LEGACY_VECTOR_FRAG, exc)
+
+
 def _offscreen(size):
     try:
         return gpu.types.GPUOffScreen(size, size, format='RGBA16F')
@@ -205,7 +265,7 @@ def _uv_array(mesh, name):
     return values
 
 
-def pull_new_uv(scan, quad, new_uv, mapping='POLYINTERP_NEAREST'):
+def pull_new_uv(scan, quad, new_uv, mapping='POLYINTERP_NEAREST', want_normals=False):
     """Give every scan triangle corner the new atlas coordinate it lands on.
 
     This is the reverse of the obvious direction, and it is the whole trick. Pushing
@@ -213,7 +273,9 @@ def pull_new_uv(scan, quad, new_uv, mapping='POLYINTERP_NEAREST'):
     fragmented atlas. Pulling the quad's UV onto the scan instead means the seam
     problem lives in the new atlas, which is coarse and ours.
 
-    Returns (corner_new_uv, corner_old_uv, tri_material_index). Scene unchanged.
+    Returns (corner_new_uv, corner_old_uv, tri_material_index, corner_normal).
+    The normals are world space and only computed when asked for; they are the
+    high-poly detail a normal bake captures. Scene unchanged.
     """
     old_name = scan.data.uv_layers.active.name if scan.data.uv_layers.active else None
     if old_name is None:
@@ -265,7 +327,14 @@ def pull_new_uv(scan, quad, new_uv, mapping='POLYINTERP_NEAREST'):
 
         corner_new = uv_new.reshape(-1, 2)[tri_loops]
         corner_old = uv_old.reshape(-1, 2)[tri_loops]
-        return corner_new, corner_old, poly_material[tri_poly]
+
+        corner_normal = None
+        if want_normals:
+            _, normal_basis, _ = _world_bases(scan)
+            corner_normal = _corner_normals(mesh).reshape(-1, 3)[tri_loops]
+            corner_normal, _ = _normalise(corner_normal @ normal_basis.T)
+
+        return corner_new, corner_old, poly_material[tri_poly], corner_normal
     finally:
         if eval_obj is not None:
             try:
@@ -417,6 +486,214 @@ def rasterize_flag(corner_uv, corner_flag, size):
     return np.array(buffer, dtype=np.float32).reshape(-1, 4)[:, 0]
 
 
+# ----------------------------------------------------------------------------
+# normals
+# ----------------------------------------------------------------------------
+
+def _normalise(vectors, eps=1e-12):
+    """Unit vectors plus a mask of which ones were long enough to trust."""
+    length = np.sqrt((vectors ** 2).sum(axis=1))
+    good = length > eps
+    out = np.zeros_like(vectors)
+    out[good] = vectors[good] / length[good][:, None]
+    return out, good
+
+
+def _world_bases(obj):
+    """Object-to-world bases: one for directions, one for normals, plus mirror flag.
+
+    Normals need the inverse transpose or non-uniform scale tilts them off the
+    surface. A negative determinant flips handedness, which flips the bitangent.
+    """
+    matrix = obj.matrix_world.to_3x3()
+    direction = np.array(matrix, dtype=np.float32)
+    normal = np.array(matrix.inverted_safe().transposed(), dtype=np.float32)
+    return direction, normal, matrix.determinant() < 0.0
+
+
+def _corner_normals(mesh):
+    """Per-loop normals. MeshLoop.normal went away in 4.1; corner_normals replaced it."""
+    count = len(mesh.loops)
+    values = np.empty(count * 3, dtype=np.float32)
+    corner = getattr(mesh, "corner_normals", None)
+    if corner is not None and len(corner) == count:
+        corner.foreach_get("vector", values)
+        return values
+    mesh.loops.foreach_get("normal", values)
+    return values
+
+
+def quad_tangent_corners(quad, new_uv):
+    """Per-corner (new_uv, tangent, bitangent sign, normal) for the quad mesh.
+
+    This is the low-poly frame the baked detail is expressed against. Returned in
+    world space, because the scan normals arrive in world space and nothing promises
+    the scan and the result object still share a transform by the time a repack-only
+    pass runs.
+
+    Four Nones if the mesh carries no such UV layer.
+    """
+    mesh = quad.data
+    if new_uv not in mesh.uv_layers:
+        return None, None, None, None
+
+    try:
+        mesh.calc_tangents(uvmap=new_uv)
+    except Exception as exc:
+        raise SinterError(
+            f"could not build a tangent frame from '{new_uv}': {exc}"
+        ) from exc
+
+    loops = len(mesh.loops)
+    tangent = np.empty(loops * 3, dtype=np.float32)
+    sign = np.empty(loops, dtype=np.float32)
+    mesh.loops.foreach_get("tangent", tangent)
+    mesh.loops.foreach_get("bitangent_sign", sign)
+    normal = _corner_normals(mesh)
+
+    try:
+        mesh.calc_loop_triangles()
+    except AttributeError:
+        pass
+
+    tri_loops = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("loops", tri_loops)
+
+    corner_uv = _uv_array(mesh, new_uv).reshape(-1, 2)[tri_loops]
+    tangent = tangent.reshape(-1, 3)[tri_loops]
+    normal = normal.reshape(-1, 3)[tri_loops]
+    sign = sign[tri_loops]
+
+    direction, normal_basis, mirrored = _world_bases(quad)
+    tangent, _ = _normalise(tangent @ direction.T)
+    normal, _ = _normalise(normal @ normal_basis.T)
+    if mirrored:
+        sign = -sign
+
+    return corner_uv, tangent, sign, normal
+
+
+def to_tangent_space(high, tangent, bitangent_sign, low):
+    """Express high-poly world normals in the low-poly tangent frame.
+
+    OpenGL green convention: +Y runs along the bitangent, which is what Blender's
+    Normal Map node reads. Getting this backwards produces a map that looks entirely
+    plausible and lights inside out, so it is pinned by test rather than by eye.
+
+    Texels whose frame is degenerate encode flat. A tangent parallel to the normal
+    carries no orientation, and guessing one would bake a lie into the map.
+
+    Returns float32 (N, 3) already encoded to 0..1.
+    """
+    high = np.asarray(high, dtype=np.float32).reshape(-1, 3)
+    tangent = np.asarray(tangent, dtype=np.float32).reshape(-1, 3)
+    low = np.asarray(low, dtype=np.float32).reshape(-1, 3)
+    sign = np.asarray(bitangent_sign, dtype=np.float32).reshape(-1)
+
+    normal, normal_ok = _normalise(low)
+    detail, detail_ok = _normalise(high)
+
+    # calc_tangents does not promise a tangent perpendicular to the normal, and
+    # interpolating across a triangle destroys any orthogonality it did have.
+    tangent, _ = _normalise(tangent)
+    tangent, tangent_ok = _normalise(
+        tangent - normal * (normal * tangent).sum(axis=1)[:, None]
+    )
+
+    handedness = np.where(sign < 0.0, -1.0, 1.0).astype(np.float32)
+    bitangent = np.cross(normal, tangent) * handedness[:, None]
+
+    local = np.stack(
+        [
+            (detail * tangent).sum(axis=1),
+            (detail * bitangent).sum(axis=1),
+            (detail * normal).sum(axis=1),
+        ],
+        axis=1,
+    )
+    local, local_ok = _normalise(local)
+
+    usable = normal_ok & detail_ok & tangent_ok & local_ok
+    local[~usable] = (0.0, 0.0, 1.0)
+    return (local * 0.5 + 0.5).astype(np.float32)
+
+
+def rasterize_vectors(corner_uv, corner_value, corner_aux, size):
+    """Draw triangles into the atlas carrying a vec3 and a scalar per corner.
+
+    Returns (size*size, 4) float32: RGB is the interpolated vector, A the scalar.
+    Callers pass 1.0 as the scalar when all they want from it is a coverage mask.
+    """
+    shader = _vector_shader()
+    offscreen = _offscreen(size)
+    try:
+        with offscreen.bind():
+            framebuffer = gpu.state.active_framebuffer_get()
+            framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0))
+            gpu.state.blend_set('NONE')
+            gpu.state.depth_test_set('NONE')
+            gpu.state.face_culling_set('NONE')
+            shader.bind()
+            batch_for_shader(
+                shader, 'TRIS',
+                {
+                    "pos_new_uv": corner_uv,
+                    "value_in": corner_value,
+                    "aux_in": corner_aux,
+                },
+            ).draw(shader)
+            buffer = framebuffer.read_color(0, 0, size, size, 4, 0, 'FLOAT')
+    finally:
+        offscreen.free()
+    return np.array(buffer, dtype=np.float32).reshape(-1, 4)
+
+
+def bake_normal_map(quad, new_uv, corner_new, corner_normal, size, settings):
+    """Tangent-space normal map: high-poly detail in the low-poly frame.
+
+    Three raster passes rather than a ray cast. The scan's own triangles are drawn at
+    their new atlas position carrying their world normals, exactly as the colour blit
+    draws them carrying their UVs, so the detail lands wherever that triangle ended
+    up. Two more passes lay down the quad mesh's tangent frame over the same atlas.
+    The per-texel conversion is then plain arithmetic.
+
+    Peak memory is three float32 RGBA readbacks at atlas resolution. At 8K that is
+    roughly 3 GB, which is why the caller warns.
+
+    Returns (rgba, covered_fraction) with rgba already encoded and dilated.
+    """
+    corner_low_uv, tangent, sign, low_normal = quad_tangent_corners(quad, new_uv)
+    if corner_low_uv is None:
+        raise SinterError(
+            f"'{quad.name}' has no '{new_uv}' layer, so there is no frame to bake into"
+        )
+
+    ones = np.ones(len(corner_new), dtype=np.float32)
+    high = rasterize_vectors(corner_new, corner_normal, ones, size)
+
+    low_ones = np.ones(len(corner_low_uv), dtype=np.float32)
+    frame_t = rasterize_vectors(corner_low_uv, tangent, sign, size)
+    frame_n = rasterize_vectors(corner_low_uv, low_normal, low_ones, size)
+
+    encoded = to_tangent_space(high[:, :3], frame_t[:, :3], frame_t[:, 3], frame_n[:, :3])
+
+    covered = (high[:, 3] > 0.0) & (frame_n[:, 3] > 0.0)
+    rgba = np.empty((size * size, 4), dtype=np.float32)
+    rgba[:, :3] = encoded
+    rgba[:, 3] = covered.astype(np.float32)
+    rgba[~covered, :3] = (0.5, 0.5, 1.0)
+
+    rgba = dilate(rgba.reshape(-1), size, settings.dilate_px).reshape(-1, 4)
+
+    # Anything dilation could not reach, and anything the scan never saw, is flat.
+    # A normal map has a correct answer for "no data", unlike a colour map.
+    still_empty = rgba[:, 3] <= 0.0
+    rgba[still_empty, :3] = (0.5, 0.5, 1.0)
+    rgba[:, 3] = 1.0
+
+    return rgba.reshape(-1), float(covered.mean())
+
+
 def dilate(rgba, size, iterations):
     """Flood covered texels outward so mip filtering cannot sample the background.
 
@@ -444,13 +721,17 @@ def dilate(rgba, size, iterations):
     return image.reshape(-1)
 
 
-def write_image(rgba, name, size, save_path=""):
+def write_image(rgba, name, size, save_path="", colorspace=None):
     image = bpy.data.images.get(name)
     if image is not None and tuple(image.size) != (size, size):
         bpy.data.images.remove(image)
         image = None
     if image is None:
         image = bpy.data.images.new(name, size, size, alpha=True, float_buffer=True)
+    if colorspace is not None:
+        # Must precede the write. Assigning a colorspace invalidates the buffer, so
+        # setting it afterwards reads back as solid black.
+        image.colorspace_settings.name = colorspace
     image.pixels.foreach_set(rgba)
     image.update()
 
@@ -464,6 +745,16 @@ def write_image(rgba, name, size, save_path=""):
 
 # ----------------------------------------------------------------------------
 
+def _normal_path(save_path):
+    """Sit the normal map next to the colour one rather than overwriting it."""
+    if not save_path:
+        return ""
+    stem, dot, extension = save_path.rpartition(".")
+    if not dot:
+        return f"{save_path}_normal"
+    return f"{stem}_normal.{extension}"
+
+
 def repack(scan, quad, new_uv, settings):
     """Full repack. Returns (image, stats dict)."""
     size = int(settings.out_size)
@@ -474,7 +765,13 @@ def repack(scan, quad, new_uv, settings):
     if not images:
         raise SinterError(f"no image textures found on '{scan.name}' materials")
 
-    corner_new, corner_old, tri_material = pull_new_uv(scan, quad, new_uv)
+    bake_normal = bool(getattr(settings, "bake_normal", False))
+    if bake_normal and size >= 8192:
+        print("[sinter] 8K normal bake holds ~3GB of readback; expect a longer pause")
+
+    corner_new, corner_old, tri_material, corner_normal = pull_new_uv(
+        scan, quad, new_uv, want_normals=bake_normal
+    )
     total_tris = len(tri_material)
 
     keep = reject_straddlers(corner_new, settings.straddle_factor)
@@ -484,6 +781,8 @@ def repack(scan, quad, new_uv, settings):
         corner_new = corner_new[corner_mask]
         corner_old = corner_old[corner_mask]
         tri_material = tri_material[keep]
+        if corner_normal is not None:
+            corner_normal = corner_normal[corner_mask]
 
     rgba = rasterize(corner_new, corner_old, tri_material, images, size)
     covered = rgba.reshape(-1, 4)[:, 3] > 0.0
@@ -504,10 +803,27 @@ def repack(scan, quad, new_uv, settings):
     rgba = dilate(rgba, size, settings.dilate_px)
     image = write_image(rgba, settings.out_image_name, size, settings.save_path)
 
-    return image, {
+    normal_image = None
+    normal_coverage = 0.0
+    if bake_normal:
+        normal_rgba, normal_coverage = bake_normal_map(
+            quad, new_uv, corner_new, corner_normal, size, settings
+        )
+        normal_image = write_image(
+            normal_rgba,
+            f"{settings.out_image_name}_normal",
+            size,
+            _normal_path(settings.save_path),
+            colorspace='Non-Color',
+        )
+        print(f"[sinter] normals    {normal_coverage * 100:.1f}% coverage "
+              f"-> '{normal_image.name}'")
+
+    return image, normal_image, {
         "triangles": total_tris,
         "rejected": rejected,
         "coverage": coverage,
         "invented_texels": invented_texels,
         "pages": len(images),
+        "normal_coverage": normal_coverage,
     }

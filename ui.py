@@ -22,6 +22,12 @@ class SINTER_PT_main(_SinterPanel, Panel):
         row.operator("sinter.pick_active", text="", icon='EYEDROPPER')
 
         layout.separator()
+        if settings.running:
+            # The button is drawn regardless; poll() greys it out for the real run.
+            # This flag only drives the label, so a stale one costs nothing.
+            box = layout.box()
+            box.label(text=f"{settings.running_stage}...", icon='SORTTIME')
+            box.label(text="Esc to cancel")
         layout.operator("sinter.run", icon='MOD_REMESH')
 
         if settings.last_result is not None:
@@ -108,6 +114,9 @@ class SINTER_PT_repack(_SinterPanel, Panel):
         layout.prop(settings, "invented_fill")
         if settings.invented_fill == 'FLAT':
             layout.prop(settings, "invented_colour")
+
+        layout.separator()
+        layout.prop(settings, "bake_normal")
 
         layout.separator()
         layout.prop(settings, "out_image_name")

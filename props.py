@@ -62,8 +62,14 @@ class SinterSettings(PropertyGroup):
     )
     preserve_sharp: BoolProperty(
         name="Preserve Sharp",
-        description="Let QuadriFlow align edge flow to sharp features",
-        default=True,
+        description=(
+            "Let QuadriFlow align edge flow to sharp features. Off by default: the "
+            "input here is always a voxel level set, whose 'sharp features' are "
+            "mostly staircase artifacts. On organic scans it produces faces tens of "
+            "times the size of the quads around them. Turn it on for hard-surface "
+            "subjects with real creases"
+        ),
+        default=False,
     )
     preserve_boundary: BoolProperty(
         name="Preserve Boundary",

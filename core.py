@@ -4,6 +4,8 @@ Every stage leaves the source scan untouched. Modifiers are added, evaluated, an
 removed; nothing is applied in place on the user's data.
 """
 
+import numpy as np
+
 import bmesh
 import bpy
 
@@ -249,7 +251,46 @@ def quadrangulate(obj, target_faces, preserve_sharp, preserve_boundary, seed):
             f"{s['overused']:,} edges on 3+ faces. Raise Voxel Size, or lower "
             "'Drop Parts Below' so fewer shells survive."
         )
+    _report_shredding(obj)
     return len(obj.data.polygons)
+
+
+def _report_shredding(obj):
+    """Say when QuadriFlow met a feature it could not wrap.
+
+    Its density is uniform. A tube thinner than about two quads has no room for a
+    ring of them, so instead of failing it flattens the feature into a ribbon and
+    leaves fins along the edge — the arms of a scanned cephalopod, a rope, a fin, a
+    leaf. The result reads as corrupt geometry rather than as a resolution limit,
+    and nothing else in the pipeline is going to mention it, so it is worth one
+    line naming the dial that moves it.
+
+    Cheap enough to run unconditionally: one pass over the edge lengths.
+    """
+    mesh = obj.data
+    if not mesh.edges:
+        return
+
+    pairs = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", pairs)
+    co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    corners = co.reshape(-1, 3)[pairs.reshape(-1, 2)]
+    lengths = np.linalg.norm(corners[:, 0] - corners[:, 1], axis=1)
+
+    median = float(np.median(lengths))
+    if median <= 0.0:
+        return
+    stretched = int((lengths > 3.0 * median).sum())
+    if stretched < 0.005 * len(lengths):
+        return
+
+    print(
+        f"[sinter] warning: {stretched:,} edges ({100.0 * stretched / len(lengths):.1f}%) "
+        f"run past 3x the median quad ({median:.4f}). QuadriFlow cannot wrap a feature "
+        f"thinner than roughly {2 * median:.3f}; those come out as flat ribbons with "
+        f"fins. Raise Target Faces to fix it — 4x the count halves the quad."
+    )
 
 
 def reproject_to_scan(quad, scan, clamp):

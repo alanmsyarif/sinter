@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.3.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.4.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -66,6 +66,15 @@ Those texels are written flat rather than given a plausible-looking guess.
 - **Straddle Reject** — drops scan triangles crossing a *new* chart seam, which would
   otherwise streak across the atlas. They leave a thin band that dilation covers. Lower
   rejects more.
+- **Target Faces** — also decides the smallest feature that survives. QuadriFlow's
+  density is uniform, and it cannot wrap a tube thinner than about two quads: it
+  flattens those into ribbons with fins instead. Quad size is roughly
+  `sqrt(surface area / target)`, and 4x the target halves it. Sinter prints a warning
+  naming the number when a run comes out that way.
+- **Preserve Sharp** — off by default, and worth leaving off for anything organic. The
+  input QuadriFlow sees is a voxel level set, so its "sharp features" are mostly
+  staircase artifacts. On a scanned squid it turned the arms into faces 54x the median
+  quad, against 12x with it off.
 - **Bake Normal Map** — captures the surface detail the quads cannot hold. Costs a second
   image and about three more atlas-sized buffers, so it is the first thing to turn off if
   a large atlas runs you out of memory.
@@ -83,6 +92,13 @@ Those texels are written flat rather than given a plausible-looking guess.
 - **Open surfaces** (a wall, a facade) come back from voxelization as a thin closed shell
   with a backside. The backside gets textured from whatever was nearest. Inherent to the
   method; delete backfaces or skip voxelization for open input.
+- **Thin appendages shred.** Arms, ropes, fins, leaves: anything thinner than roughly two
+  quads comes back as a flat ribbon with fins along it, because a uniform quad field has
+  no room for a ring of quads around it. Voxelization is not the culprit — a 12.75-unit
+  squid at voxel 0.02 keeps every arm and sucker, and QuadriFlow is what loses them. The
+  dial is Target Faces: on that squid, 50k gave 0.042 quads and flattened the arms, 200k
+  gave 0.022 and kept them as tubes with the sucker rows intact. The last of the tips
+  (0.036 thick) shredded at both. Trim them or accept them.
 - **The scan's own normal map cannot be carried over.** The geometry changed, so a
   tangent-space map authored against the old surface is meaningless on the new one. The
   normal map Sinter bakes is a fresh one derived from the scan's *geometry*; that is a

@@ -60,7 +60,14 @@ Those texels are written flat rather than given a plausible-looking guess.
 
 ## Settings that matter
 
-- **Voxel Size** — features thinner than this vanish. The single most consequential dial.
+- **Voxel Size** — features thinner than this vanish. The single most consequential dial,
+  and the counter-intuitive one: *coarser is usually better here*. It sets how big the
+  mesh QuadriFlow has to chew, which is what drives QuadriFlow's runtime, while
+  Target Faces sets the quad size that decides quality. Detail lost to a coarse voxel is
+  put back by reproject and the normal map; time lost to a fine one is not. On a squid
+  at a 200k target: voxel 0.01 hands QuadriFlow 1.26M faces, voxel 0.02 hands it 311k
+  (316s), voxel 0.05 hands it 47k (221s) and gives the *cleanest* arms of the three,
+  because the sub-quad flanges it cannot resolve are gone before it ever sees them.
 - **Clamp** — reprojection limit as a multiple of voxel size. Also defines what counts as
   invented geometry.
 - **Straddle Reject** — drops scan triangles crossing a *new* chart seam, which would

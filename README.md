@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.4.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.5.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -133,6 +133,13 @@ QuadriFlow dominates, and its minute is not reducible from an add-on. It is a bl
 call inside Blender, and Blender's own background-job path for it cannot be driven from
 Python: invoked that way it returns immediately and then never completes. So Blender will
 grey out and Windows will say "not responding" for roughly that minute. Nothing is wrong.
+
+Its cost climbs steeply with both dials. On a 311k-face voxel mesh from a 12.75-unit
+squid: 38s at a 50k target, 235s at 150k, 316s at 200k, and over 40 minutes at 400k,
+where it was killed rather than waited out. Input size multiplies all of it — the same
+scan at voxel 0.01 hands QuadriFlow 1.26M faces instead of 311k. Voxel Size is the
+cheaper dial: it only has to resolve the scan, because reproject puts the detail back
+afterwards. Sinter warns before the wait when the input passes 750k faces.
 
 Repack scales with atlas area, not triangle count — everything except the initial raster
 is per-texel. On an RTX 4060 Laptop: 4K colour only ~0.9s, 4K with the normal bake ~5s,

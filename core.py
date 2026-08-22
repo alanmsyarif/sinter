@@ -224,6 +224,19 @@ def _rejection_stats(obj):
 
 def quadrangulate(obj, target_faces, preserve_sharp, preserve_boundary, seed):
     """QuadriFlow, via the built-in operator. Operates in place on obj."""
+    # Said before the wait, not after it. QuadriFlow is a blocking call with no
+    # progress and no way to interrupt it, so a big input reads as a hung Blender.
+    # Measured on a 311k-face voxel mesh: 38s at 50k target, 316s at 200k, over 40
+    # minutes at 400k. Input size multiplies all of that.
+    faces = len(obj.data.polygons)
+    if faces > 750_000:
+        print(
+            f"[sinter] quadriflow input is {faces:,} faces at a {int(target_faces):,} "
+            "target. This is a blocking call: Blender will stop responding until it "
+            "returns, and that can be tens of minutes at this size. A coarser Voxel "
+            "Size is the cheapest way down — reproject puts the scan's detail back "
+            "afterwards either way."
+        )
     with _Selection(obj):
         try:
             result = bpy.ops.object.quadriflow_remesh(

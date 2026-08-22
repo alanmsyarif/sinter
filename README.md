@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.5.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.6.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -30,6 +30,34 @@ QuadriFlow takes effect when it returns — which at a fine voxel size can be a 
 more. The viewport stays usable in the gaps.
 
 Every stage prints timings and counts to the console.
+
+## Skipping quadrangulation
+
+**Target Faces 0** runs voxelize, reproject, unwrap and repack, and leaves QuadriFlow
+out. The result is the voxel mesh itself: dense, triangulated, no edge flow — and every
+feature QuadriFlow would have shredded still there, because nothing ever reduced it.
+
+This is the escape hatch for subjects a uniform quad field cannot hold: arms, fins,
+ropes, leaves, the sucker flanges down a squid's arms. Measured on that squid at voxel
+0.02, 4K atlas, no normal bake:
+
+| | with QuadriFlow (200k) | Target Faces 0 |
+|---|---|---|
+| faces | 128,171 quads | 311,475 |
+| time | ~5 min | **6.8s** |
+| thin features | flanges torn into fins | intact |
+| atlas coverage | ~50% | 13.8% at the default Straddle Reject, **96% with it raised** |
+
+The catch is in the atlas, not the geometry. Smart UV Project on a voxel mesh makes
+charts about the size of the scan's own triangles, and Straddle Reject — which exists to
+drop triangles spanning a new chart seam — then reads most of the scan as straddlers.
+At the default 4.0 it threw away 20% of the triangles and 80% of the atlas. **Raise
+Straddle Reject well past its slider (type 1000) when Target Faces is 0**; there are no
+coarse charts left for a triangle to straddle.
+
+Even packed, the charts are tiny and numerous, so a 4K atlas here holds far less usable
+detail per surface area than a 4K atlas over quads. Use this mode when the geometry is
+the deliverable and the texture is a bonus, not the other way round.
 
 ## Why the texture is repacked and not reused
 
@@ -78,6 +106,8 @@ Those texels are written flat rather than given a plausible-looking guess.
   flattens those into ribbons with fins instead. Quad size is roughly
   `sqrt(surface area / target)`, and 4x the target halves it. Sinter prints a warning
   naming the number when a run comes out that way.
+  naming the number when a run comes out that way. **Set it to 0 to skip QuadriFlow
+  altogether** and unwrap the voxel mesh as it is — see *Skipping quadrangulation*.
 - **Preserve Sharp** — off by default, and worth leaving off for anything organic. The
   input QuadriFlow sees is a voxel level set, so its "sharp features" are mostly
   staircase artifacts. On a scanned squid it turned the arms into faces 54x the median

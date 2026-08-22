@@ -55,9 +55,13 @@ class SinterSettings(PropertyGroup):
     # --- quadrangulate -----------------------------------------------------
     target_faces: IntProperty(
         name="Target Faces",
-        description="Quad count requested from QuadriFlow",
+        description=(
+            "Quad count requested from QuadriFlow. Set to 0 to skip quadrangulation "
+            "entirely and unwrap the voxel mesh as it is: keeps features too thin for "
+            "a quad, at the cost of a dense triangle mesh and a badly packed atlas"
+        ),
         default=5000,
-        min=16,
+        min=0,
         soft_max=200000,
     )
     preserve_sharp: BoolProperty(

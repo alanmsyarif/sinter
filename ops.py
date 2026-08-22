@@ -71,6 +71,14 @@ class _Run:
                   f"dropped {dropped} loose shells {self._since()}")
 
     def quadriflow(self):
+        # Target Faces 0 is the escape hatch for subjects QuadriFlow cannot keep: a
+        # uniform quad field shreds anything thinner than about two quads, and on a
+        # scanned cephalopod that is the sucker flanges down every arm. Unwrapping the
+        # voxel mesh directly keeps them. The price is in the atlas, not the geometry.
+        if self.settings.target_faces <= 0:
+            self.faces = len(self.quad.data.polygons)
+            print(f"[sinter] quadriflow skipped, keeping {self.faces:,} voxel faces")
+            return
         self._mark()
         self.faces = core.quadrangulate(
             self.quad, self.settings.target_faces, self.settings.preserve_sharp,

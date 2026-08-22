@@ -323,6 +323,12 @@ def reproject_to_scan(quad, scan, clamp):
     mod.use_project_x = False
     mod.use_project_y = False
     mod.use_project_z = False
+    # cull_face stays off on purpose. Culling back faces looks like the fix for a ray
+    # punching through a thin arm to the far wall, and it does cut those, but half the
+    # quad vertices sit just inside the scan surface and their correct hit is a back
+    # face too. Measured on a squid at voxel 0.05: culling moved the mean distance to
+    # the scan from 0.0004 to 0.0030 and the median from 0 to 0.001, to save 0.2% of
+    # the stretched edges. Detail recovery is the whole point of this stage.
     mod.project_limit = clamp
     bpy.context.view_layer.update()
     _replace_mesh_from_eval(quad)

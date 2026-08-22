@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.2.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.3.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -16,7 +16,7 @@ Panel appears at **3D View ▸ N ▸ Sinter**.
 | QuadriFlow | Quads at the requested face count |
 | Reproject | Shrinkwrap back onto the original scan, distance-clamped. Recovers detail voxelization ate and restores UV correspondence. Vertices past the clamp are marked `sinter_invented` |
 | Unwrap | Smart UV Project on the quad mesh. Few, large charts |
-| Repack | Every scan triangle is drawn at its new atlas position, sampling its own native texels |
+| Repack | Every scan triangle is drawn at its new atlas position, sampling its own native texels. Edge dilation is a GPU pass over the finished atlas |
 | Normals | Optional tangent-space normal map, from the same raster carrying world normals instead of UVs |
 
 ## Running it
@@ -90,7 +90,8 @@ Those texels are written flat rather than given a plausible-looking guess.
 - **A normal map cannot fix a silhouette.** Detail comes back, profiles do not. If edges
   read as too coarse, raise Target Faces rather than the atlas size.
 - **Memory.** The colour readback is roughly 1 GB of float32 at 8K. The normal bake holds
-  three more buffers of the same size — about 3 GB at 8K, 800 MB at 4K.
+  three more buffers of the same size — about 3 GB at 8K, 800 MB at 4K. Dilation adds
+  VRAM rather than RAM: three RGBA16F atlases, 1.6 GB at 8K.
 - **Junk within a voxel of the subject** is fused before the hygiene stage can see it.
   Remove obvious background geometry by hand first.
 - **Esc during a long stage waits for that stage.** See *Running it*.
@@ -105,15 +106,28 @@ Measured on a 918k-triangle scan, voxel 0.01, 4K atlas, normal bake on:
 | hygiene | ~5s |
 | **quadriflow** | **~58s** |
 | reproject + unwrap | <1s |
-| repack + normals | ~51s |
+| repack + normals | ~5s |
 
-Two things dominate. Repack scales with atlas area — 4K without the normal bake is
-about half, 1K about a seventh — so that is the dial to reach for.
+The repack row was re-measured after the GPU dilation change, on synthetic input at the
+same atlas size; the rest of the table is from the original scan run. Repack's only
+triangle-dependent parts are the UV pull and the colour raster, 0.3s together at 65k
+triangles.
 
-QuadriFlow's minute is not reducible from an add-on. It is a blocking call inside
-Blender, and Blender's own background-job path for it cannot be driven from Python:
-invoked that way it returns immediately and then never completes. So Blender will grey
-out and Windows will say "not responding" for roughly that minute. Nothing is wrong.
+QuadriFlow dominates, and its minute is not reducible from an add-on. It is a blocking
+call inside Blender, and Blender's own background-job path for it cannot be driven from
+Python: invoked that way it returns immediately and then never completes. So Blender will
+grey out and Windows will say "not responding" for roughly that minute. Nothing is wrong.
+
+Repack scales with atlas area, not triangle count — everything except the initial raster
+is per-texel. On an RTX 4060 Laptop: 4K colour only ~0.9s, 4K with the normal bake ~5s,
+8K with the normal bake ~21s. The slowest part left is the tangent-space encode, which is
+numpy over every covered texel.
+
+Dilation used to be that part, and much worse: as numpy it rolled the whole atlas eight
+times per iteration, 62s per pass at 4K and roughly 250s at 8K, run twice when a normal
+map is baked, allocating gigabytes on the way. On a 16 GB machine an 8K bake went to swap
+and Blender stopped responding for minutes. It is now a GPU ping-pong pass: 0.16s at 4K,
+0.58s at 8K, same result to within RGBA16F rounding.
 
 Peak memory is around 8 GB on that input, most of it Blender's own OpenVDB grid during
 voxelize (about 2.7 GB) and the hygiene bmesh (about 1.2 GB), neither of which the
@@ -133,7 +147,9 @@ normal map decodes back to the normals that went into it (median error 0.000°).
 
 Covered by tests in the repository: the stage decomposition and cancellation, and the
 tangent-space maths, including handedness, green-channel direction, non-uniform scale and
-mirrored transforms.
+mirrored transforms. `test_blit.py` pins the GPU dilation against the numpy flood it
+replaced and the per-texel independence the chunked normal encode relies on — run it with
+`blender -b --python test_blit.py`.
 
 Not covered: whether Esc routes correctly from a real keypress, which needs a human, and
 whether the result looks right under light, which is a judgement call. A small pre-existing

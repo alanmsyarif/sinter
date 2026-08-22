@@ -54,6 +54,40 @@ void main()
 }
 """
 
+_DILATE_VERT = """
+void main()
+{
+    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+# One iteration of the flood. A covered texel passes through untouched; an uncovered
+# one takes the mean of whichever of its eight neighbours are covered.
+_DILATE_FRAG = """
+void main()
+{
+    ivec2 here = ivec2(gl_FragCoord.xy);
+    vec4 texel = texelFetch(src_tex, here, 0);
+    if (texel.a > 0.0) {
+        FragColor = texel;
+        return;
+    }
+    vec3 total = vec3(0.0);
+    float hits = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            vec4 neighbour = texelFetch(src_tex, (here + ivec2(dx, dy) + size) % size, 0);
+            if (neighbour.a > 0.0) {
+                total += neighbour.rgb;
+                hits += 1.0;
+            }
+        }
+    }
+    FragColor = hits > 0.0 ? vec4(total / hits, 1.0) : vec4(0.0);
+}
+"""
+
 _LEGACY_BLIT_VERT = """
 in vec2 pos_new_uv;
 in vec2 uv_old_in;
@@ -203,6 +237,18 @@ def _vector_shader():
         return gpu.shader.create_from_info(info)
     except Exception as exc:
         return _legacy_shader("vector", _LEGACY_VECTOR_VERT, _LEGACY_VECTOR_FRAG, exc)
+
+
+def _dilate_shader():
+    """No legacy GLSL twin: this one is new, and 5.0 is the floor the manifest sets."""
+    info = gpu.types.GPUShaderCreateInfo()
+    info.sampler(0, 'FLOAT_2D', "src_tex")
+    info.push_constant('IVEC2', "size")
+    info.vertex_in(0, 'VEC2', "pos")
+    info.fragment_out(0, 'VEC4', "FragColor")
+    info.vertex_source(_DILATE_VERT)
+    info.fragment_source(_DILATE_FRAG)
+    return gpu.shader.create_from_info(info)
 
 
 def _offscreen(size):
@@ -678,17 +724,28 @@ def bake_normal_map(quad, new_uv, corner_new, corner_normal, size, settings):
     frame_t = rasterize_vectors(corner_low_uv, tangent, sign, size)
     frame_n = rasterize_vectors(corner_low_uv, low_normal, low_ones, size)
 
-    encoded = to_tangent_space(high[:, :3], frame_t[:, :3], frame_t[:, 3], frame_n[:, :3])
     covered = (high[:, 3] > 0.0) & (frame_n[:, 3] > 0.0)
+
+    rgba = np.empty((size * size, 4), dtype=np.float32)
+    rgba[:, :3] = (0.5, 0.5, 1.0)
+    rgba[:, 3] = covered
+
+    # Covered texels only, a chunk at a time. Both halves of that matter at 8K: the
+    # uncovered ones were being encoded and then overwritten as flat anyway, and
+    # to_tangent_space builds a dozen temporaries the shape of its input, which at
+    # full atlas size is 800 MB each and enough to put the machine into swap.
+    lit = np.flatnonzero(covered)
+    step = 4 << 20
+    for start in range(0, len(lit), step):
+        block = lit[start:start + step]
+        rgba[block, :3] = to_tangent_space(
+            high[block, :3], frame_t[block, :3], frame_t[block, 3], frame_n[block, :3]
+        )
+    del lit
 
     # Three atlas-sized readbacks, ~800 MB at 4K. Nothing below needs them, and
     # dilation is about to allocate again.
     del high, frame_t, frame_n
-
-    rgba = np.empty((size * size, 4), dtype=np.float32)
-    rgba[:, :3] = encoded
-    rgba[:, 3] = covered.astype(np.float32)
-    rgba[~covered, :3] = (0.5, 0.5, 1.0)
 
     rgba = dilate(rgba.reshape(-1), size, settings.dilate_px).reshape(-1, 4)
 
@@ -704,35 +761,49 @@ def bake_normal_map(quad, new_uv, corner_new, corner_normal, size, settings):
 def dilate(rgba, size, iterations):
     """Flood covered texels outward so mip filtering cannot sample the background.
 
-    np.roll wraps at the atlas border. Harmless in practice because charts do not sit
-    flush against the edge once island_margin is non-zero.
+    On the GPU, because this is the one pass whose cost is per-texel rather than per
+    triangle. The numpy version rolled the whole atlas eight times per iteration:
+    62s and ~6 GB of churn for one 4K pass, run twice when a normal map is baked,
+    which is what pushed a 16 GB machine into swap at 8K and froze Blender.
+
+    Texel lookups wrap at the atlas border, matching the np.roll version it replaced.
+    Harmless in practice because charts do not sit flush against the edge once
+    island_margin is non-zero.
     """
-    image = rgba.reshape(size, size, 4)
-    neighbours = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+    if iterations <= 0:
+        return rgba
 
-    # Allocated once and cleared per pass. At 4K these are 200 MB and 67 MB, and the
-    # loop used to throw away a fresh pair every iteration.
-    accumulated = np.zeros((size, size, 3), dtype=np.float32)
-    count = np.zeros((size, size), dtype=np.float32)
+    shader = _dilate_shader()
+    # ponytail: three RGBA16F atlases live at once, 1.6 GB of VRAM at 8K. Fine on a
+    # discrete card; chunk into tiles if someone runs 8K on shared memory.
+    source = gpu.types.GPUTexture(
+        (size, size), format='RGBA16F',
+        data=gpu.types.Buffer('FLOAT', size * size * 4, rgba),
+    )
+    textures = (
+        gpu.types.GPUTexture((size, size), format='RGBA16F'),
+        gpu.types.GPUTexture((size, size), format='RGBA16F'),
+    )
+    framebuffers = tuple(
+        gpu.types.GPUFrameBuffer(color_slots=(texture,)) for texture in textures
+    )
+    quad = batch_for_shader(shader, 'TRI_FAN', {"pos": ((0, 0), (1, 0), (1, 1), (0, 1))})
 
+    # First pass reads the upload, every pass after it reads what the other slot
+    # last held. Only the final result is read back: one transfer, not one per pass.
+    current, slot = source, 0
     for _ in range(iterations):
-        mask = image[..., 3] > 0.0
-        if mask.all():
-            break
-        accumulated.fill(0.0)
-        count.fill(0.0)
-        for dy, dx in neighbours:
-            # One roll over both axes instead of two nested ones: same wrap, half
-            # the temporaries.
-            shifted = np.roll(image[..., :3], (dy, dx), axis=(0, 1))
-            shifted_mask = np.roll(mask, (dy, dx), axis=(0, 1)).astype(np.float32)
-            accumulated += shifted * shifted_mask[..., None]
-            count += shifted_mask
-        fill = (~mask) & (count > 0.0)
-        image[fill, :3] = accumulated[fill] / count[fill][:, None]
-        image[fill, 3] = 1.0
+        with framebuffers[slot].bind():
+            gpu.state.blend_set('NONE')
+            gpu.state.depth_test_set('NONE')
+            shader.bind()
+            shader.uniform_sampler("src_tex", current)
+            shader.uniform_int("size", (size, size))
+            quad.draw(shader)
+        current, slot = textures[slot], 1 - slot
 
-    return image.reshape(-1)
+    buffer = framebuffers[1 - slot].read_color(0, 0, size, size, 4, 0, 'FLOAT')
+    return np.asarray(buffer, dtype=np.float32).reshape(-1)
 
 
 def write_image(rgba, name, size, save_path="", colorspace=None):

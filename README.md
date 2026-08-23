@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.8.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.9.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -113,6 +113,17 @@ Normal Map node when **Build Material** is on. OpenGL green convention.
 
 Where reprojection hit the clamp, the surface is voxel invention and has no true normal.
 Those texels are written flat rather than given a plausible-looking guess.
+
+**The result is shaded smooth before the bake, on purpose.** A tangent-space map is
+written against the low-poly's own corner normals, so the two only cancel if the mesh
+is shaded the same way at render time as it was at bake time. Voxel remesh output is
+flat, and retopo arriving from other applications usually is too — bake against that
+and the map absorbs the per-face normal jumps, which stay invisible while the mesh is
+flat-shaded and appear as a triangle-by-triangle mosaic the moment anyone shades it
+smooth. Measured on a 40k-face retopo at 8K: a 24-32 texel mosaic across every chart,
+edge energy 0.00261 against 0.00147 once the frame is smooth. Sharp edges and custom
+split normals are left alone — the renderer honours those too, so map and mesh still
+agree.
 
 ## Settings that matter
 

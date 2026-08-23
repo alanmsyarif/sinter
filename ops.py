@@ -112,6 +112,10 @@ class _Run:
 
     def unwrap(self):
         self._mark()
+        # Before the bake, not after: the normal map is written against this mesh's
+        # corner normals, so the shading has to be settled first or the map carries
+        # the faceting instead of cancelling it.
+        core.shade_smooth(self.quad)
         core.unwrap(self.quad, NEW_UV, self.settings.angle_limit,
                     self.settings.island_margin)
         print(f"[sinter] unwrap     {self._since()}")
@@ -325,6 +329,7 @@ class SINTER_OT_repack(Operator):
             if NEW_UV not in quad.data.uv_layers:
                 raise SinterError(f"'{quad.name}' has no '{NEW_UV}' layer; run the full pipeline")
 
+            core.shade_smooth(quad)   # the bake writes against this mesh's normals
             image, normal_image, stats = blit.repack(scan, quad, NEW_UV, settings)
             if settings.build_material:
                 core.build_material(quad, image, NEW_UV, normal_image)

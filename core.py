@@ -423,6 +423,29 @@ def mark_invented(quad, scan, clamp):
     return sum(values)
 
 
+def shade_smooth(obj):
+    """Make every face smooth before a tangent-space bake.
+
+    The frame the normal map is written against is the mesh's own corner normals. On a
+    flat-shaded mesh those are constant per face and jump at every face edge, so the
+    map ends up carrying the low-poly's faceting: render it flat and the two cancel,
+    shade it smooth and every triangle shows as a cell. Voxel remesh output is flat,
+    and so is most retopo arriving from elsewhere, which makes this the default trap
+    rather than the corner case. Measured on a 40k-face squid retopo at 8K: the
+    faceting is a 24-32 texel mosaic across every chart.
+
+    Sharp edges and custom split normals are left alone. Those are shading the
+    renderer will honour too, so the map and the mesh still agree.
+    """
+    mesh = obj.data
+    sharp = mesh.attributes.get("sharp_face")
+    if sharp is not None:
+        mesh.attributes.remove(sharp)
+    smooth = np.ones(len(mesh.polygons), dtype=bool)
+    mesh.polygons.foreach_set("use_smooth", smooth)
+    mesh.update()
+
+
 def unwrap(quad, uv_name, angle_limit, island_margin):
     """Fresh Smart UV Project on the quad mesh.
 

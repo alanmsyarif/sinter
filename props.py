@@ -20,6 +20,16 @@ class SinterSettings(PropertyGroup):
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'MESH',
     )
+    quad_source: PointerProperty(
+        name="Retopo Mesh",
+        description=(
+            "Use this mesh instead of remeshing the scan. Voxelize, hygiene and "
+            "QuadriFlow are skipped and the run starts at reproject, so a retopo built "
+            "elsewhere keeps its own topology. Left untouched; the run works on a copy"
+        ),
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'MESH',
+    )
 
     # --- voxelize ----------------------------------------------------------
     voxel_size: FloatProperty(

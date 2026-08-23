@@ -55,6 +55,17 @@ class _Run:
     # --- stages -------------------------------------------------------------
 
     def voxelize(self):
+        # A retopo built elsewhere replaces the first three stages outright. It arrives
+        # with topology someone chose on purpose, so remeshing it, healing it, or
+        # running QuadriFlow over it would all be destroying the reason it exists.
+        source = self.settings.quad_source
+        if source is not None:
+            self.quad = core.adopt(source, name=f"{source.name}_sinter")
+            core.check_aligned(self.quad, self.scan)
+            self.faces = len(self.quad.data.polygons)
+            print(f"[sinter] using '{source.name}' as the retopo, "
+                  f"{self.faces:,} faces; voxelize, hygiene and quadriflow skipped")
+            return
         self._mark()
         self.quad = core.voxelize(
             self.scan, self.settings.voxel_size, self.settings.voxel_adaptivity,
@@ -63,6 +74,8 @@ class _Run:
         print(f"[sinter] voxelize   {len(self.quad.data.polygons):,} faces {self._since()}")
 
     def hygiene(self):
+        if self.settings.quad_source is not None:
+            return
         self._mark()
         slivers = core.heal_slivers(self.quad, self.settings.voxel_size)
         dropped = core.drop_small_parts(self.quad, self.settings.min_part_ratio)
@@ -75,6 +88,8 @@ class _Run:
         # uniform quad field shreds anything thinner than about two quads, and on a
         # scanned cephalopod that is the sucker flanges down every arm. Unwrapping the
         # voxel mesh directly keeps them. The price is in the atlas, not the geometry.
+        if self.settings.quad_source is not None:
+            return
         if self.settings.target_faces <= 0:
             self.faces = len(self.quad.data.polygons)
             print(f"[sinter] quadriflow skipped, keeping {self.faces:,} voxel faces")

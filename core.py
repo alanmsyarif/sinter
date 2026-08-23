@@ -87,6 +87,66 @@ class _Selection:
 # stages
 # ----------------------------------------------------------------------------
 
+def adopt(obj, name):
+    """Independent copy of a mesh someone else built, ready to be worked on.
+
+    Same promise the voxelize path makes about the scan: the object the user points at
+    is never modified, so a reproject that goes wrong costs them nothing.
+    """
+    mesh = obj.data.copy()
+    mesh.name = f"{name}_mesh"
+    copy = bpy.data.objects.new(name, mesh)
+    copy.matrix_world = obj.matrix_world.copy()
+    collection = obj.users_collection[0] if obj.users_collection else bpy.context.collection
+    collection.objects.link(copy)
+    return copy
+
+
+def check_aligned(quad, scan, samples=200, tolerance=0.02):
+    """Refuse a retopo that is not sitting on the scan.
+
+    A mesh retopologised in another application arrives with whatever transform the
+    exporter felt like, and Blender's importers add their own axis conventions on top.
+    Misaligned, every stage downstream still runs: reproject finds nothing within the
+    clamp and marks the whole mesh invented, the UV pull lands on nothing, and the
+    atlas comes out at one percent coverage. All of that looks like a texture bug.
+    Measured on a retopo left in the wrong frame: 93% of vertices invented, 1.1%
+    coverage, no error anywhere.
+
+    Cheap because it only needs a verdict: a couple of hundred vertices against the
+    scan's own BVH.
+    """
+    vertices = quad.data.vertices
+    if not vertices:
+        raise SinterError(f"'{quad.name}' has no geometry")
+
+    size = max(scan.dimensions)
+    if size <= 0.0:
+        return
+
+    to_scan = scan.matrix_world.inverted() @ quad.matrix_world
+    step = max(1, len(vertices) // samples)
+    distances = []
+    for index in range(0, len(vertices), step):
+        point = to_scan @ vertices[index].co
+        hit, location, _normal, _index = scan.closest_point_on_mesh(point)
+        if hit:
+            distances.append((location - point).length)
+
+    if not distances:
+        raise SinterError(f"nothing on '{scan.name}' is reachable from '{quad.name}'")
+
+    distances.sort()
+    median = distances[len(distances) // 2]
+    if median > tolerance * size:
+        raise SinterError(
+            f"'{quad.name}' does not sit on '{scan.name}': its vertices are a median "
+            f"{median:.3f} from the scan surface, {median / size * 100:.0f}% of the "
+            f"model's size. Match its transform to the scan (Object > Apply > All "
+            f"Transforms on both usually does it) and run again"
+        )
+
+
 def voxelize(scan, voxel_size, adaptivity, name):
     """OpenVDB level set remesh.
 

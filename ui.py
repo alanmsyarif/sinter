@@ -20,6 +20,9 @@ class SINTER_PT_main(_SinterPanel, Panel):
         row = layout.row(align=True)
         row.prop(settings, "scan", text="")
         row.operator("sinter.pick_active", text="", icon='EYEDROPPER')
+        layout.prop(settings, "quad_source", text="Retopo")
+        if settings.quad_source is not None:
+            layout.label(text="Starts at reproject", icon='INFO')
 
         layout.separator()
         if settings.running:

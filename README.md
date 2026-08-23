@@ -4,7 +4,7 @@ Quad retopology for raw photogrammetry, without a Cycles bake. Blender 5.0+.
 
 ## Install
 
-Extensions ▸ Install from Disk ▸ pick `sinter-0.2.6.zip`.
+Extensions ▸ Install from Disk ▸ pick `sinter-0.2.8.zip`.
 Panel appears at **3D View ▸ N ▸ Sinter**.
 
 ## What it does
@@ -30,6 +30,34 @@ QuadriFlow takes effect when it returns — which at a fine voxel size can be a 
 more. The viewport stays usable in the gaps.
 
 Every stage prints timings and counts to the console.
+
+## Bringing your own retopo
+
+Point **Retopo** at a mesh and Sinter skips voxelize, hygiene and QuadriFlow entirely,
+starting at reproject. Use it when the retopology came from somewhere else — ZBrush,
+Instant Meshes, a hand-built cage — and all you want from Sinter is the surface fit and
+the texture. Your mesh is never modified; the run works on a copy.
+
+What still runs: **reproject** (shrinkwrap onto the scan, distance-clamped, invented
+vertices flagged), **unwrap**, **repack**, **normals**. Clamp distance is still
+`Clamp x Voxel Size`, so with no voxelize stage in the run, Voxel Size is just the
+scale knob that dial reads from.
+
+The retopo has to sit on the scan. A mesh imported from another application usually
+does not: exporters and importers each apply their own axis convention, and nothing
+downstream notices. Misaligned, reproject finds no surface within the clamp and flags
+the whole mesh invented, the UV pull lands on nothing, and the atlas comes out at 1%
+coverage — which reads as a texture bug. Sinter measures the fit before it starts and
+refuses the run instead, naming the distance. Apply transforms on both objects if it
+does.
+
+Measured on a 126k-quad retopo against the 897k-triangle squid, 4K atlas, no normal
+bake: 7.0s end to end, 93.5% atlas coverage, 981 of 125,992 vertices invented.
+
+If you want *only* the reproject and none of the texture work, you do not need Sinter
+at all — it is a Shrinkwrap modifier with Project mode, both directions, no axis, and
+Project Limit set to your clamp. See `reproject_to_scan` in `core.py`.
+
 
 ## Skipping quadrangulation
 

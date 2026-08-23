@@ -572,6 +572,35 @@ def _corner_normals(mesh):
     return values
 
 
+def _tangent_ready(mesh):
+    """(mesh, throwaway) — the same mesh, or a triangulated copy if it has n-gons.
+
+    calc_tangents only handles tris and quads. Voxelize and QuadriFlow never produce
+    anything else, but a retopo built somewhere else routinely does, and the failure
+    lands as 'Tangent space can only be computed for tris/quads' from three stages
+    downstream of the mesh that caused it.
+
+    Triangulating a copy is safe because every value taken from it is read per loop
+    triangle anyway: same surface, same UVs, more corners.
+    """
+    totals = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", totals)
+    if len(totals) == 0 or int(totals.max()) <= 4:
+        return mesh, None
+
+    import bmesh
+
+    ngons = int((totals > 4).sum())
+    print(f"[sinter] {ngons:,} n-gons: triangulating a copy for the tangent frame")
+    copy = mesh.copy()
+    bm = bmesh.new()
+    bm.from_mesh(copy)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bm.to_mesh(copy)
+    bm.free()
+    return copy, copy
+
+
 def quad_tangent_corners(quad, new_uv):
     """Per-corner (new_uv, tangent, bitangent sign, normal) for the quad mesh.
 
@@ -582,10 +611,18 @@ def quad_tangent_corners(quad, new_uv):
 
     Four Nones if the mesh carries no such UV layer.
     """
-    mesh = quad.data
-    if new_uv not in mesh.uv_layers:
+    if new_uv not in quad.data.uv_layers:
         return None, None, None, None
 
+    mesh, throwaway = _tangent_ready(quad.data)
+    try:
+        return _tangent_corners(quad, mesh, new_uv)
+    finally:
+        if throwaway is not None:
+            bpy.data.meshes.remove(throwaway)
+
+
+def _tangent_corners(quad, mesh, new_uv):
     try:
         mesh.calc_tangents(uvmap=new_uv)
     except Exception as exc:
